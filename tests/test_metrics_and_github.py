@@ -1,0 +1,378 @@
+"""Tests for Quantified Metrics Detection, GitHub Auto-Extraction, Skills Grouping, and Clean Resume Rendering."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+
+import pymupdf
+
+from src.analysis.ats_analyzer import evaluate_ats, scan_missing_metrics
+from src.analysis.job_matcher import analyze_job_match
+from src.analysis.resume_improver import (
+    apply_verified_metric_to_bullet,
+    generate_bullet_rewrites,
+    generate_smart_questions,
+)
+from src.generators.resume_builder import (
+    build_optimized_resume_content,
+    extract_verified_skills,
+    generate_ats_docx,
+    generate_ats_pdf,
+)
+from src.github_metrics import fetch_github_repo_metrics, parse_github_repo_url
+from src.models import ContactInfo, ParsedJobDescription, ParsedResume, ResumeLayoutStats, UserConfirmations
+from src.parsers.resume_parser import parse_resume
+from src.utils.text_utils import extract_hard_metrics, has_measurable_metric, split_skills_outside_parens
+
+
+def test_hard_metric_detection_handles_examples_and_ignores_years() -> None:
+    assert has_measurable_metric("Processed 52,097 records from retail transactions.") is True
+    assert has_measurable_metric("Served 27K customers across regional outlets.") is True
+    assert has_measurable_metric("Supported 989M revenue reporting pipeline.") is True
+    assert has_measurable_metric("Improved model with 36% accuracy and 20% reduction in errors.") is True
+    assert has_measurable_metric("Resolved 10 ad-hoc requests per sprint.") is True
+    assert "36%" in extract_hard_metrics("Achieved 36% accuracy on holdout test set.")
+
+    assert has_measurable_metric("Built sales dashboard in Python 3 during 2024 - 2025.") is False
+    assert has_measurable_metric("Deployed web service on AWS EC2 and S3.") is False
+
+
+def test_step5_flags_entries_lacking_metrics_and_preserves_quantified_ones() -> None:
+    resume = ParsedResume(
+        filename="analyst.docx",
+        file_type="docx",
+        raw_text="",
+        cleaned_text="",
+        sections={
+            "experience": [
+                "Data Analyst Intern | Acme Corp | Jan 2024 - Jun 2024",
+                "• Automated weekly reporting workflows using Python and SQL.",
+                "• Built executive dashboards for stakeholders.",
+                "Junior Analyst | Beta Inc | Jul 2023 - Dec 2023",
+                "• Processed 52,097 records and resolved 10 ad-hoc requests weekly.",
+            ],
+            "projects": [
+                "Sales Insights Dashboard | Power BI | https://github.com/alex/sales-bi",
+                "• Built interactive Power BI dashboard for regional sales.",
+                "Churn Predictor | Python",
+                "• Trained classifier achieving 36% accuracy improvement over baseline.",
+            ],
+        },
+        detected_headings=["experience", "projects"],
+        contact=ContactInfo(name="Alex", github_urls=["https://github.com/alex"]),
+        layout=ResumeLayoutStats(),
+    )
+
+    audit = evaluate_ats(resume, target_role="Data Analyst")
+    flagged = audit.missing_metric_entries
+    assert len(flagged) == 2
+
+    exp_flag = [e for e in flagged if e.section == "Experience"][0]
+    assert "Acme Corp" in exp_flag.entry_title
+    assert len(exp_flag.unquantified_bullets) == 2
+    assert exp_flag.bullet_ids == ["b1", "b2"]
+
+    proj_flag = [e for e in flagged if e.section == "Projects"][0]
+    assert "Sales Insights Dashboard" in proj_flag.entry_title
+    assert proj_flag.github_url == "https://github.com/alex/sales-bi"
+    assert proj_flag.bullet_ids == ["b4"]
+
+
+def test_github_prioritizes_largest_csv_and_omits_raw_filenames() -> None:
+    assert parse_github_repo_url("https://github.com/octocat/hello-world.git") == ("octocat", "hello-world")
+    assert parse_github_repo_url("https://github.com/octocat") is None
+
+    readme_md = (
+        "# Retail Sales Analytics\n"
+        "Analyzed 27K customers with 12 DAX measures and 6 KPIs in Power BI.\n"
+        "Model achieved 89.4% accuracy.\n"
+    )
+    readme_b64 = base64.b64encode(readme_md.encode("utf-8")).decode("ascii")
+    tiny_people_csv = "person_id,name\n" + "\n".join(f"{i},Person{i}" for i in range(1, 14)) + "\n"
+    large_orders_csv = "order_id,customer_id,amount,region\n" + "\n".join(
+        f"{i},{i % 500},99.5,West" for i in range(1, 1201)
+    ) + "\n"
+    sql_body = (
+        "CREATE TABLE orders (id INT);\n"
+        "CREATE TABLE customers (id INT);\n"
+        "CREATE TABLE products (id INT);\n"
+        + "\n".join(f"SELECT COUNT(*) FROM orders WHERE id > {i};" for i in range(11))
+    )
+    ipynb_body = json.dumps(
+        {
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "source": ["print(df.shape)"],
+                    "outputs": [{"output_type": "stream", "text": ["Accuracy: 0.92"]}],
+                }
+            ]
+        }
+    )
+
+    class _FakeResp:
+        def __init__(self, status_code: int, json_data=None, text_data: str = ""):
+            self.status_code = status_code
+            self._json = json_data
+            self.text = text_data
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._json
+
+        def iter_content(self, chunk_size: int = 65536):
+            yield self.text.encode("utf-8")
+
+    class _FakeSession:
+        def get(self, url: str, headers=None, timeout=10, stream=False):
+            if url == "https://api.github.com/repos/alex/sales-bi":
+                return _FakeResp(200, {"description": "Sales BI", "language": "Python", "default_branch": "main"})
+            if url == "https://api.github.com/repos/alex/sales-bi/readme":
+                return _FakeResp(200, {"encoding": "base64", "content": readme_b64})
+            if url == "https://api.github.com/repos/alex/sales-bi/git/trees/main?recursive=1":
+                return _FakeResp(
+                    200,
+                    {
+                        "tree": [
+                            {"type": "blob", "path": "data/people.csv", "size": len(tiny_people_csv)},
+                            {"type": "blob", "path": "data/orders.csv", "size": len(large_orders_csv)},
+                            {"type": "blob", "path": "sql/sales_analysis.sql", "size": len(sql_body)},
+                            {"type": "blob", "path": "notebooks/model.ipynb", "size": len(ipynb_body)},
+                        ]
+                    },
+                )
+            if url.endswith("/data/people.csv"):
+                return _FakeResp(200, text_data=tiny_people_csv)
+            if url.endswith("/data/orders.csv"):
+                return _FakeResp(200, text_data=large_orders_csv)
+            if url.endswith("/sql/sales_analysis.sql"):
+                return _FakeResp(200, text_data=sql_body)
+            if url.endswith("/notebooks/model.ipynb"):
+                return _FakeResp(200, text_data=ipynb_body)
+            return _FakeResp(404)
+
+    metrics = fetch_github_repo_metrics("https://github.com/alex/sales-bi", session=_FakeSession())  # type: ignore[arg-type]
+    assert metrics.error == ""
+    joined_facts = " | ".join(metrics.verified_facts)
+    # Largest table (1,200 rows) selected; tiny 13-row table excluded; zero raw filenames!
+    assert "1,200 records across 4 columns" in joined_facts
+    assert "13 rows" not in joined_facts
+    assert "3 relational SQL tables" in joined_facts
+    assert "11 analytical SQL queries" in joined_facts
+    for ext in (".csv", ".sql", ".py", ".ipynb"):
+        assert ext not in joined_facts.lower()
+        assert ext not in metrics.summary_metric.lower()
+
+
+def test_one_metric_per_bullet_and_natural_synthesis() -> None:
+    resume = ParsedResume(
+        filename="r.docx",
+        file_type="docx",
+        raw_text="",
+        cleaned_text="",
+        sections={
+            "projects": [
+                "Retail MySQL & Power BI Analytics | https://github.com/alex/retail-bi",
+                "• Designed normalized MySQL database schema for retail orders.",
+                "• Built interactive Power BI dashboard for regional trends.",
+            ]
+        },
+        detected_headings=["projects"],
+        contact=ContactInfo(name="Alex"),
+        layout=ResumeLayoutStats(),
+    )
+    confirmations = UserConfirmations(
+        github_extracted_facts={
+            "sq_metric_b1": {
+                "repo_url": "https://github.com/alex/retail-bi",
+                "bullet_ids": ["b1", "b2"],
+                "verified_facts": ["3 relational SQL tables", "12 DAX measures"],
+                "summary_metric": "3 relational SQL tables, 12 DAX measures",
+            }
+        }
+    )
+    rewrites = generate_bullet_rewrites(resume, confirmations=confirmations)
+    assert len(rewrites) == 2
+    # Each bullet gets strictly ONE distinct metric, naturally phrased without raw parentheses
+    assert "3 relational SQL tables" in rewrites[0].improved
+    assert "12 DAX measures" not in rewrites[0].improved
+    assert "12 DAX measures" in rewrites[1].improved
+    assert "3 relational SQL tables" not in rewrites[1].improved
+    assert "(3 relational SQL tables)" not in rewrites[0].improved
+    assert apply_verified_metric_to_bullet("Cleaned sales data.", "people.csv (13 rows)") == "Cleaned sales data covering 13 rows."
+
+
+def test_grouped_skills_preserve_parentheses_without_splitting() -> None:
+    raw = "Tools: Advanced Excel (Pivot Tables, XLOOKUP), Python (Pandas, NumPy), SQL (MySQL, PostgreSQL)"
+    assert split_skills_outside_parens(raw.split(":", 1)[1]) == [
+        "Advanced Excel (Pivot Tables, XLOOKUP)",
+        "Python (Pandas, NumPy)",
+        "SQL (MySQL, PostgreSQL)",
+    ]
+
+    resume = ParsedResume(
+        filename="skills.docx",
+        file_type="docx",
+        raw_text=raw,
+        cleaned_text=raw,
+        sections={"skills": [raw]},
+        detected_headings=["skills"],
+        contact=ContactInfo(name="Alex"),
+        layout=ResumeLayoutStats(),
+    )
+    jd = ParsedJobDescription(
+        raw_text="Required: Python, Pandas, SQL, MySQL",
+        required_skills=["Python", "Pandas", "SQL", "MySQL"],
+    )
+    match = analyze_job_match(resume, jd)
+    skills = extract_verified_skills(resume, match, jd, UserConfirmations())
+    assert "Advanced Excel (Pivot Tables, XLOOKUP)" in skills
+    assert "Python (Pandas, NumPy)" in skills
+    assert "SQL (MySQL, PostgreSQL)" in skills
+    assert "XLOOKUP)" not in skills
+    assert "NumPy)" not in skills
+    # Avoids duplicating standalone "Python" or "Pandas" when already in "Python (Pandas, NumPy)"
+    assert "Python" not in skills
+    assert "Pandas" not in skills
+
+
+def test_preserves_exact_role_titles_dates_and_merges_wrapped_pdf_bullets() -> None:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    lines = [
+        "Priya Sharma",
+        "priya@example.com | 9876543210",
+        "Skills",
+        "Tools: Advanced Excel (Pivot Tables, XLOOKUP), Python (Pandas, NumPy)",
+        "Experience",
+        "Data Analyst Intern | Tech Solutions Pvt. Ltd. | Jan 2024 - Jun 2024",
+        "• Cleaned 52,097 retail records in Python and removed null",
+        "duplicates.",
+        "• Built Power BI dashboards for customer retention and",
+        "segment insights.",
+        "Education",
+        "B.Tech Computer Science, 2024",
+    ]
+    y = 50
+    for ln in lines:
+        page.insert_text((50, y), ln, fontsize=11)
+        y += 16
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    parsed = parse_resume("priya_resume.pdf", pdf_bytes)
+    assert any("duplicates." in b for b in parsed.bullets)
+    assert any("segment insights." in b for b in parsed.bullets)
+
+    rewrites = generate_bullet_rewrites(parsed)
+    # Role header with >8 words and exact dates must NOT be rewritten into a bullet
+    assert all("Tech Solutions Pvt. Ltd." not in rw.original for rw in rewrites)
+
+    confirmations = UserConfirmations(accepted_bullet_ids=[rw.id for rw in rewrites])
+    content = build_optimized_resume_content(
+        resume=parsed,
+        jd=None,
+        job_match=None,
+        rewrites=rewrites,
+        confirmations=confirmations,
+    )
+    # Exact company, title, and dates preserved verbatim; no generic sentence above role; no standalone bold fragments
+    assert content.experience_bullets[0] == "Data Analyst Intern | Tech Solutions Pvt. Ltd. | Jan 2024 - Jun 2024"
+    assert all(b.startswith("• ") for b in content.experience_bullets[1:])
+    assert not any(b.strip() in {"duplicates.", "segment insights."} for b in content.experience_bullets)
+    assert not any("Performed data analytics" in b for b in content.experience_bullets)
+
+    exported_pdf = generate_ats_pdf(content)
+    exported_docx = generate_ats_docx(content)
+    assert len(exported_pdf) > 100 and len(exported_docx) > 100
+    re_parsed = parse_resume("exported.pdf", exported_pdf)
+    assert "Data Analyst Intern | Tech Solutions Pvt. Ltd. | Jan 2024" in re_parsed.cleaned_text
+    assert "Advanced Excel (Pivot Tables, XLOOKUP)" in re_parsed.cleaned_text
+
+
+def test_apptest_steps_5_to_7_missing_metrics_and_github_flow(monkeypatch) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    from src.ai.ollama_client import OllamaStatus
+    from src.github_metrics import GitHubRepoMetrics
+
+    def _fake_fetch(url: str, *args, **kwargs) -> GitHubRepoMetrics:
+        return GitHubRepoMetrics(
+            repo_url="https://github.com/alex/retail-bi",
+            owner="alex",
+            repo="retail-bi",
+            row_counts=["52,097 records across 12 columns"],
+            dax_counts=["14 DAX measures"],
+            verified_facts=["52,097 records across 12 columns", "14 DAX measures"],
+            summary_metric="52,097 records across 12 columns, 14 DAX measures",
+        )
+
+    monkeypatch.setattr("ui.pages.smart_questions.fetch_github_repo_metrics", _fake_fetch)
+
+    resume = ParsedResume(
+        filename="resume.docx",
+        file_type="docx",
+        raw_text="Summary\nData Analyst.\nSkills\nPython (Pandas, NumPy), SQL\nProjects\nRetail BI | https://github.com/alex/retail-bi\n• Built sales dashboard in Power BI.",
+        cleaned_text="Summary\nData Analyst.\nSkills\nPython (Pandas, NumPy), SQL\nProjects\nRetail BI | https://github.com/alex/retail-bi\n• Built sales dashboard in Power BI.",
+        lines=[
+            "Summary",
+            "Data Analyst.",
+            "Skills",
+            "Python (Pandas, NumPy), SQL",
+            "Projects",
+            "Retail BI | https://github.com/alex/retail-bi",
+            "• Built sales dashboard in Power BI.",
+        ],
+        bullets=["Built sales dashboard in Power BI."],
+        sections={
+            "summary": ["Data Analyst."],
+            "skills": ["Python (Pandas, NumPy), SQL"],
+            "projects": [
+                "Retail BI | https://github.com/alex/retail-bi",
+                "• Built sales dashboard in Power BI.",
+            ],
+        },
+        detected_headings=["summary", "skills", "projects"],
+        contact=ContactInfo(
+            name="Alex",
+            emails=["alex@example.com"],
+            phones=["9876543210"],
+            github_urls=["https://github.com/alex/retail-bi"],
+        ),
+        layout=ResumeLayoutStats(word_count=55, bullet_count=1),
+    )
+
+    at = AppTest.from_file(r"D:\ai-resume-analyzer\app.py", default_timeout=20)
+    at.session_state["ollama_status"] = OllamaStatus(available=False, models=[], error="")
+    at.session_state["target_job_role"] = "Data Analyst"
+    at.session_state["parsed_resume"] = resume
+    at.session_state["current_page"] = "ATS Analysis"
+    at.run()
+
+    assert not at.exception
+    missing_entries = at.session_state["missing_metric_entries"]
+    assert len(missing_entries) == 1
+    assert missing_entries[0].section == "Projects"
+
+    [b for b in at.button if "Continue to 6." in b.label][0].click().run()
+    assert not at.exception
+    assert at.session_state["current_page"] == "Smart Questions"
+
+    gh_inputs = [ti for ti in at.text_input if ti.key == "sq_github_input_sq_metric_b1"]
+    assert len(gh_inputs) == 1
+    assert gh_inputs[0].value == "https://github.com/alex/retail-bi"
+
+    [b for b in at.button if b.key == "sq_continue_step7_btn"][0].click().run()
+    assert not at.exception
+    assert at.session_state["current_page"] == "Resume Optimization"
+
+    rewrites = at.session_state["bullet_rewrites"]
+    assert len(rewrites) == 1
+    assert "52,097 records across 12 columns" in rewrites[0].improved
+    assert rewrites[0].github_metric_source == "https://github.com/alex/retail-bi"
+    assert ".csv" not in rewrites[0].improved.lower()
