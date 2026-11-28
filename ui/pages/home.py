@@ -27,19 +27,20 @@ def render_home() -> None:
     comp = st.session_state.optimization_comparison
     active_model = get_active_model()
 
-    h_left, h_right = st.columns([3, 1.15])
+    h_left, h_right = st.columns([3, 1.15], vertical_alignment="center")
     with h_left:
         st.markdown(
             """
             <div class="rf-hero">
-                <h1>Welcome back <span class="rf-gradient-text">⚡</span></h1>
-                <p>Optimize your resume for your exact target job role with transparent Before &amp; After ATS scoring.</p>
+                <div>
+                    <h1>Welcome back <span class="rf-gradient-text">⚡</span></h1>
+                    <p>Optimize your resume for your exact target job role with transparent Before &amp; After ATS scoring.</p>
+                </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
     with h_right:
-        st.markdown("<div style='height:1.1rem;'></div>", unsafe_allow_html=True)
         cta_label = "🎯 Select Target Role" if not target_role else "🎯 Change Target Role"
         if st.button(cta_label, type="primary", use_container_width=True):
             _go_to("Target Job Role")

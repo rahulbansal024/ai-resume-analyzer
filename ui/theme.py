@@ -19,8 +19,14 @@ DARK_SAAS_CSS = """
         color: #F8FAFC !important;
     }
 
+    [data-testid="stHeader"] {
+        background: transparent !important;
+    }
+
+    [data-testid="stAppViewContainer"] .main .block-container,
+    .main .block-container,
     .block-container {
-        padding-top: 1.4rem;
+        padding-top: 3.5rem !important;
         padding-bottom: 2.5rem;
         max-width: 1280px;
     }
@@ -112,10 +118,16 @@ DARK_SAAS_CSS = """
 
     /* Top Greeting Banner */
     .rf-hero {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 1rem;
         background: linear-gradient(135deg, rgba(17, 22, 41, 0.95) 0%, rgba(24, 28, 58, 0.95) 60%, rgba(30, 41, 82, 0.9) 100%);
         border: 1px solid rgba(139, 92, 246, 0.32);
         border-radius: 16px;
         padding: 1.3rem 1.5rem;
+        margin-top: 0;
         margin-bottom: 1.15rem;
         box-shadow: 0 12px 32px rgba(7, 9, 19, 0.55);
     }
