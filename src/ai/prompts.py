@@ -73,20 +73,23 @@ def build_bullet_rewrite_prompt(
     job_title: str,
     target_keywords: list[str],
     verified_metrics_by_id: dict[str, str] | None = None,
+    project_context_by_id: dict[str, dict] | None = None,
 ) -> tuple[str, str]:
     """Build prompts to improve bullet clarity without inventing skills or metrics."""
     system_prompt = (
         HONESTY_SYSTEM_RULES
         + "\nWhen improving a bullet for the target role:\n"
-        "- Follow the structure: Action Verb + Task + Tools/Methods + Verified Result/Impact.\n"
+        "- Follow the ATS Project/Experience formula: Action Verb + Technical Stack/Method + Business Problem Solved + Verified Repo Metric.\n"
+        "- Example formula output: 'Built an automated Power BI and MySQL sales dashboard to uncover regional profit leaks across 1,173 records and 9 columns.'\n"
         "- Write in clean, recruiter-ready English modeled on top Data Analyst resumes.\n"
         "- Use strong action verbs such as Developed, Analyzed, Automated, Implemented, Optimized, "
         "Designed, Built, Improved, Created, Delivered, Streamlined, Evaluated, Visualized, Transformed, Managed, Executed.\n"
-        "- Keep each bullet short, crisp, and ATS-friendly (12–24 words, single sentence).\n"
+        "- Strict Length Limit: keep EVERY rewritten bullet strictly 18–25 words (1.5–2 lines, single crisp sentence).\n"
         "- Remove filler phrases like 'worked on', 'responsible for', 'helped with', 'in order to', or 'various'.\n"
         "- NEVER include raw filenames (.csv, .sql, .py, .ipynb) or nested parentheses in any bullet.\n"
+        "- If project_purpose is provided for a bullet, weave the real-world problem/purpose naturally alongside the technical stack.\n"
         "- Strict One-Metric-Per-Bullet rule: use the single verified_metric provided for that bullet ID only once; NEVER repeat the same metric across two bullets or twice inside the same sentence.\n"
-        "- Always write metrics using exact digits from verified_metric (e.g., '11 analytical SQL queries', NEVER 'eleven') and NEVER guess dataset sizes from memory.\n"
+        "- Always write metrics using exact digits from verified_metric / repo_metrics (e.g., '11 analytical SQL queries', NEVER 'eleven') and NEVER guess dataset sizes from memory.\n"
         "- If verified_metric contains dataset row/column counts (e.g., '1,173 records across 9 columns') or SQL counts, weave EVERY provided verified number naturally into the rewritten bullet(s) without changing the numbers.\n"
         "- If verified_metric is empty and the original bullet lacks numbers, improve it using truthful descriptive impact instead of inventing numbers, "
         "and set needs_metric_confirmation=true with a short metric_prompt.\n"
@@ -94,10 +97,16 @@ def build_bullet_rewrite_prompt(
     )
     enriched_bullets = []
     metrics_map = verified_metrics_by_id or {}
+    context_map = project_context_by_id or {}
     for b in bullets[:12]:
         item = dict(b)
         if metrics_map.get(b["id"]):
             item["verified_metric"] = metrics_map[b["id"]]
+        ctx = context_map.get(b["id"]) or {}
+        if ctx.get("purpose"):
+            item["project_purpose"] = ctx["purpose"]
+        if ctx.get("repo_metrics"):
+            item["repo_metrics"] = ctx["repo_metrics"]
         enriched_bullets.append(item)
     payload_json = json.dumps(enriched_bullets, indent=2)
     keywords_str = ", ".join(target_keywords[:15]) if target_keywords else "None specified"

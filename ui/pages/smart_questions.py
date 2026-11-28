@@ -293,6 +293,37 @@ def render_smart_questions() -> None:
             confirmations.project_link_inputs = proj_links_in
             st.session_state.confirmations = confirmations
 
+    discovered_projects = list(st.session_state.get("discovered_projects") or [])
+    projects_missing_purpose = [
+        p for p in discovered_projects
+        if not p.get("has_problem_in_bullets") and not (p.get("readme_purpose") or "").strip()
+    ]
+    if projects_missing_purpose:
+        with st.container(border=True):
+            st.markdown("### 🎯 Project Purpose & Problem Solved")
+            st.caption(
+                "Add a concise problem or business goal solved for any project below so Step 7 "
+                "can combine it with your verified GitHub metrics into crisp ATS bullets (optional)."
+            )
+            purposes_in = dict(getattr(confirmations, "project_purposes", {}) or {})
+            for idx, proj in enumerate(projects_missing_purpose):
+                proj_title = str(proj.get("title") or f"Project {idx + 1}").strip()
+                entered_p = st.text_input(
+                    f"What problem or goal did '{proj_title}' solve? (Optional)",
+                    value=purposes_in.get(proj_title, str(proj.get("purpose") or "")),
+                    placeholder="e.g., Uncovered regional profit leaks across retail categories",
+                    key=f"sq_proj_purpose_{idx}",
+                ).strip()
+                if entered_p:
+                    purposes_in[proj_title] = entered_p
+                    proj["purpose"] = entered_p
+                else:
+                    purposes_in.pop(proj_title, None)
+                    proj["purpose"] = ""
+            confirmations.project_purposes = purposes_in
+            st.session_state.discovered_projects = discovered_projects
+            st.session_state.confirmations = confirmations
+
     if questions:
         for q in questions:
             with st.container(border=True):

@@ -220,6 +220,7 @@ class UserConfirmations:
     profile_linkedin_url: str = ""
     profile_github_url: str = ""
     project_link_inputs: dict[str, str] = field(default_factory=dict)
+    project_purposes: dict[str, str] = field(default_factory=dict)
     confirmed_honesty_declaration: bool = False
 
 

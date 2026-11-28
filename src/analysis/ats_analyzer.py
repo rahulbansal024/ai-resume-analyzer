@@ -188,6 +188,20 @@ def scan_missing_metrics(resume: ParsedResume) -> list[MissingMetricEntry]:
     return flagged_entries
 
 
+_PROBLEM_PURPOSE_RE = re.compile(
+    r"\b(?:to\s+(?:identify|uncover|detect|predict|recommend|improve|reduce|track|monitor|automate|streamline|prevent|evaluate|optimize|model|solve|increase|boost|deliver)"
+    r"|in\s+order\s+to|for\s+(?:better\s+decision|decision[- ]making|revenue|profit|retention|fraud|churn|forecasting|segmentation|insight|insights)"
+    r"|solving|addressed|business\s+problem|profit\s+leak|pain\s+point|bottleneck)\b",
+    re.I,
+)
+
+
+def bullet_has_clear_problem(bullets: list[str] | str) -> bool:
+    """Return True when resume bullets clearly explain a business or user problem/goal solved."""
+    text = " ".join(bullets) if isinstance(bullets, list) else str(bullets or "")
+    return bool(_PROBLEM_PURPOSE_RE.search(text))
+
+
 def _lookup_link_map_url(link_map: dict[str, str], title: str) -> str:
     """Return any embedded PDF/DOCX hyperlink URL matching a project title."""
     if not link_map or not title:
@@ -256,6 +270,9 @@ def auto_discover_and_enrich_projects(
                     "url": resolved_url,
                     "bullet_ids": b_ids,
                     "repo_metrics": [],
+                    "purpose": "",
+                    "readme_purpose": "",
+                    "has_problem_in_bullets": bullet_has_clear_problem(cur_bullets),
                     "source": "direct" if resolved_url else "",
                 }
             )
@@ -295,6 +312,9 @@ def auto_discover_and_enrich_projects(
                     "url": resolved_u,
                     "bullet_ids": [bullet_id_map[cleaned_b.lower()]] if cleaned_b.lower() in bullet_id_map else [],
                     "repo_metrics": [],
+                    "purpose": "",
+                    "readme_purpose": "",
+                    "has_problem_in_bullets": bullet_has_clear_problem(cleaned_b),
                     "source": "direct" if resolved_u else "",
                 }
             )
@@ -352,10 +372,15 @@ def auto_discover_and_enrich_projects(
                 payload = dict(existing_payload)
 
             proj["repo_metrics"] = list(payload.get("repo_metrics") or payload.get("verified_facts") or [])
+            readme_purpose = str(payload.get("purpose") or "").strip()
+            if readme_purpose:
+                proj["readme_purpose"] = readme_purpose
+                if not proj["purpose"]:
+                    proj["purpose"] = readme_purpose
             if confirmations is not None and proj["url"]:
                 b_ids = list(proj["bullet_ids"])
                 key = f"sq_metric_{b_ids[0]}" if b_ids else f"proj_{proj['title'][:30]}"
-                if not payload.get("error") and (proj["repo_metrics"] or payload.get("verified_facts")):
+                if not payload.get("error") and (proj["repo_metrics"] or payload.get("verified_facts") or readme_purpose):
                     payload["bullet_ids"] = b_ids
                     payload["entry_title"] = proj["title"]
                     extracted = dict(confirmations.github_extracted_facts or {})
@@ -369,6 +394,15 @@ def auto_discover_and_enrich_projects(
                     repo_urls_map = dict(confirmations.github_repo_urls or {})
                     repo_urls_map.setdefault(key, proj["url"])
                     confirmations.github_repo_urls = repo_urls_map
+
+    # Merge any user-entered project purposes from Step 6
+    user_purposes = dict(getattr(confirmations, "project_purposes", {}) or {}) if confirmations else {}
+    for proj in raw_projects:
+        for p_title, p_text in user_purposes.items():
+            cleaned_p = str(p_text or "").strip()
+            if cleaned_p and (p_title.lower() in proj["title"].lower() or proj["title"].lower() in p_title.lower()):
+                proj["purpose"] = cleaned_p
+                break
 
     if missing_entries:
         for entry in missing_entries:

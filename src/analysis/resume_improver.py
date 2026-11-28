@@ -420,6 +420,129 @@ def _enforce_project_repo_metrics(
                 target_rw.rationale = f"{target_rw.rationale.rstrip('.')} Verified from GitHub ({repo_url})."
 
 
+def _build_project_context_by_bullet(
+    resume: ParsedResume,
+    confirmations: UserConfirmations | None,
+    resolved_by_id: dict[str, tuple[str, str]],
+) -> dict[str, dict]:
+    """Map each project bullet ID to its verified repo_metrics and concise business purpose."""
+    context_by_id: dict[str, dict] = {}
+    if confirmations is None:
+        return context_by_id
+
+    for payload in (confirmations.github_extracted_facts or {}).values():
+        if not isinstance(payload, dict) or payload.get("error"):
+            continue
+        purpose = str(payload.get("purpose") or "").strip()
+        metrics_list = [
+            strip_raw_filenames(str(m))
+            for m in (payload.get("repo_metrics") or payload.get("verified_facts") or [])
+            if strip_raw_filenames(str(m))
+        ]
+        for bid in payload.get("bullet_ids") or []:
+            ctx = context_by_id.setdefault(bid, {"purpose": "", "repo_metrics": []})
+            if purpose and not ctx["purpose"]:
+                ctx["purpose"] = purpose
+            if metrics_list and not ctx["repo_metrics"]:
+                ctx["repo_metrics"] = list(metrics_list)
+
+    user_purposes = dict(getattr(confirmations, "project_purposes", {}) or {})
+    if user_purposes:
+        section_bullets = _collect_section_bullets(resume)
+        bid_by_text = {b["text"].lower(): b["id"] for b in section_bullets if b["section"] == "Projects"}
+        cur_header = ""
+        for raw_ln in resume.sections.get("projects", []):
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if is_role_or_project_header(ln):
+                cur_header = strip_bullet_prefix(ln).lower()
+                continue
+            cleaned = strip_bullet_prefix(ln).lower()
+            bid = bid_by_text.get(cleaned)
+            if not bid:
+                continue
+            for p_title, p_text in user_purposes.items():
+                cleaned_p = str(p_text or "").strip()
+                if cleaned_p and (p_title.lower() in cur_header or cur_header in p_title.lower() or not cur_header):
+                    ctx = context_by_id.setdefault(bid, {"purpose": "", "repo_metrics": []})
+                    ctx["purpose"] = cleaned_p
+                    break
+
+    for bid, (assigned_metric, _) in resolved_by_id.items():
+        if assigned_metric:
+            ctx = context_by_id.setdefault(bid, {"purpose": "", "repo_metrics": []})
+            if not ctx["repo_metrics"]:
+                ctx["repo_metrics"] = [assigned_metric]
+
+    return context_by_id
+
+
+def _concise_purpose_clause(purpose: str) -> str:
+    """Convert a sentence like 'Uncovered regional profit leaks...' into a tight infinitive/goal clause."""
+    raw = re.sub(r"\s+", " ", (purpose or "").strip()).rstrip(".,;:")
+    if not raw:
+        return ""
+    raw = re.sub(
+        r"^(?:this\s+project\s+|businesses\s+need\s+(?:a\s+clear\s+understanding\s+of|to)\s+|designed\s+to\s+|built\s+to\s+|aims?\s+to\s+|to\s+)",
+        "",
+        raw,
+        flags=re.I,
+    ).strip()
+    words = raw.split()
+    if len(words) > 8:
+        words = words[:8]
+    phrase = " ".join(words).rstrip(".,;:")
+    if not phrase:
+        return ""
+    first = phrase.split()[0].lower()
+    verb_map = {
+        "uncovered": "uncover",
+        "identified": "identify",
+        "tracked": "track",
+        "improved": "improve",
+        "reduced": "reduce",
+        "automated": "automate",
+        "analyzed": "analyze",
+        "predicted": "predict",
+        "recommended": "recommend",
+        "streamlined": "streamline",
+        "monitored": "monitor",
+        "evaluated": "evaluate",
+        "optimized": "optimize",
+    }
+    if first in verb_map:
+        rest = " ".join(phrase.split()[1:])
+        return f"to {verb_map[first]} {rest}".strip()
+    if first in {"uncover", "identify", "track", "improve", "reduce", "automate", "analyze", "predict", "recommend", "streamline", "monitor", "evaluate", "optimize"}:
+        return f"to {phrase}".strip()
+    if first in {"regional", "sales", "profit", "customer", "retail", "revenue", "better"}:
+        return f"for {phrase[0].lower() + phrase[1:]}".strip()
+    return f"for {phrase[0].lower() + phrase[1:]}".strip()
+
+
+def _weave_purpose_into_bullet(bullet_text: str, purpose: str) -> str:
+    """Insert a concise purpose clause into a rule-based bullet that lacks one, keeping word count crisp."""
+    base = (bullet_text or "").strip()
+    if not base or not purpose:
+        return base
+    # Do not clutter bullets that already explain purpose/problem ("to uncover...", "to identify...", "for ...")
+    if re.search(
+        r"\b(?:to\s+(?:identify|uncover|detect|predict|recommend|improve|reduce|track|monitor|automate|streamline|prevent|evaluate|optimize|enable|support)|for\s+(?:decision|profit|revenue|retention|forecasting|segmentation|insights))\b",
+        base,
+        re.I,
+    ):
+        return base
+    clause = _concise_purpose_clause(purpose)
+    if not clause:
+        return base
+    base_no_dot = base.rstrip(".")
+    combined = f"{base_no_dot} {clause}."
+    if len(combined.split()) <= 26:
+        return combined
+    return base
+
+
 def generate_bullet_rewrites(
     resume: ParsedResume,
     jd: ParsedJobDescription | None = None,
@@ -442,6 +565,8 @@ def generate_bullet_rewrites(
         else:
             resolved_by_id[bid] = _resolve_verified_metric_for_bullet(bid, confirmations, used_metrics)
 
+    project_context_by_id = _build_project_context_by_bullet(resume, confirmations, resolved_by_id)
+
     ai_by_id: dict[str, dict] = {}
     if ollama_client and model:
         payload_bullets = [
@@ -458,6 +583,7 @@ def generate_bullet_rewrites(
             job_title=job_title,
             target_keywords=target_keywords,
             verified_metrics_by_id=metrics_for_prompt,
+            project_context_by_id=project_context_by_id,
         )
         try:
             response = ollama_client.chat_json(
@@ -479,6 +605,9 @@ def generate_bullet_rewrites(
         orig = b["text"]
         orig_has_metric = has_measurable_metric(orig)
         verified_metric, github_source = resolved_by_id.get(bid, ("", ""))
+        ctx = project_context_by_id.get(bid) or {}
+        proj_purpose = str(ctx.get("purpose") or "").strip()
+        proj_repo_metrics = " ".join(ctx.get("repo_metrics") or [])
         fact_warnings: list[str] = []
 
         ai_item = ai_by_id.get(bid)
@@ -489,11 +618,16 @@ def generate_bullet_rewrites(
             metric_prompt = str(ai_item.get("metric_prompt", "")).strip()
         else:
             improved, rationale = _rule_based_bullet_improve(orig)
+            if proj_purpose:
+                with_purpose = _weave_purpose_into_bullet(improved, proj_purpose)
+                if with_purpose != improved:
+                    improved = with_purpose
+                    rationale = f"{rationale.rstrip('.')} Added project purpose."
             needs_metric = not orig_has_metric
             metric_prompt = ""
 
         # HONESTY GUARD 1: Catch any numeric claim invented by the model.
-        allowed_numeric_source = f"{orig} {verified_metric}".strip()
+        allowed_numeric_source = f"{orig} {verified_metric} {proj_repo_metrics}".strip()
         invented_nums = contains_unverified_numbers(allowed_numeric_source, improved)
         if invented_nums:
             fact_warnings.append(

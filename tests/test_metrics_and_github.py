@@ -869,3 +869,139 @@ def test_word_number_metrics_prevent_duplicate_across_suffix_and_prompt_blocks_m
         )
         == "Engineered eleven analytical SQL queries for customer segmentation."
     )
+
+
+def test_extract_project_purpose_and_step6_purpose_prompt_and_step7_ats_formula() -> None:
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+
+    from src.github_metrics import _extract_purpose_from_readme
+
+    readme = (
+        "# Global Sales Performance Dashboard\n"
+        "## Business Problem\n"
+        "Businesses need visibility into regional profit leaks across product categories.\n"
+        "## Tools Used\n"
+        "- Excel\n- MySQL\n- Power BI\n"
+    )
+    extracted_purpose = _extract_purpose_from_readme(readme)
+    assert "regional profit leaks" in extracted_purpose.lower()
+
+    # Step 6 prompts ONLY for the project lacking clear purpose in bullets & README
+    app_path = str(Path(__file__).resolve().parents[1] / "app.py")
+    at = AppTest.from_file(app_path, default_timeout=20)
+    at.run()
+    at.session_state.target_job_role = "Data Analyst"
+    at.session_state.parsed_resume = ParsedResume(
+        filename="candidate.docx",
+        file_type="docx",
+        raw_text="",
+        cleaned_text="",
+        sections={
+            "summary": ["Data Analyst skilled in SQL, Excel, and Power BI."],
+            "skills": ["SQL, Excel, Power BI, Python"],
+            "projects": [
+                "Global Sales Dashboard | https://github.com/alex/sales-dash",
+                "• Built an interactive dashboard in MySQL and Power BI.",
+                "Churn Modeling System",
+                "• Built a Python pipeline to predict customer churn across subscription tiers.",
+            ],
+            "education": ["B.Tech Computer Science, 2025"],
+        },
+        detected_headings=["summary", "skills", "projects", "education"],
+        contact=ContactInfo(
+            name="Alex",
+            emails=["alex@example.com"],
+            phones=["9876543210"],
+            linkedin_urls=["https://linkedin.com/in/alex"],
+            github_urls=["https://github.com/alex"],
+        ),
+        layout=ResumeLayoutStats(),
+    )
+    at.session_state.discovered_projects = [
+        {
+            "title": "Global Sales Dashboard",
+            "url": "https://github.com/alex/sales-dash",
+            "bullet_ids": ["b1"],
+            "repo_metrics": ["1,173 records", "9 columns"],
+            "purpose": "",
+            "readme_purpose": "",
+            "has_problem_in_bullets": False,
+        },
+        {
+            "title": "Churn Modeling System",
+            "url": "",
+            "bullet_ids": ["b2"],
+            "repo_metrics": [],
+            "purpose": "",
+            "readme_purpose": "",
+            "has_problem_in_bullets": True,
+        },
+    ]
+    at.session_state.current_page = "Smart Questions"
+    at.run()
+
+    purpose_inputs = [ti for ti in at.text_input if "problem or goal" in (ti.label or "").lower()]
+    assert len(purpose_inputs) == 1
+    assert "Global Sales Dashboard" in purpose_inputs[0].label
+    purpose_inputs[0].set_value("Uncovered regional profit leaks across retail categories")
+    at.run()
+
+    confirmations_state = at.session_state.confirmations
+    assert confirmations_state.project_purposes.get("Global Sales Dashboard") == (
+        "Uncovered regional profit leaks across retail categories"
+    )
+    assert at.session_state.discovered_projects[0]["purpose"] == (
+        "Uncovered regional profit leaks across retail categories"
+    )
+
+    # Step 7 passes project_purpose + repo_metrics to LLM prompt and allows all repo_metrics numbers
+    captured_user_prompts: list[str] = []
+
+    class _FormulaLLM:
+        def chat_json(self, model, system_prompt, user_prompt, temperature=0.1):
+            captured_user_prompts.append(user_prompt)
+            assert "18–25 words" in system_prompt or "18-25 words" in system_prompt
+            return {
+                "rewrites": [
+                    {
+                        "id": "b1",
+                        "improved": (
+                            "Built an automated Power BI and MySQL sales dashboard to uncover "
+                            "regional profit leaks across 1,173 records and 9 columns."
+                        ),
+                        "rationale": "Applied ATS action + stack + purpose + metric formula.",
+                        "needs_metric_confirmation": False,
+                        "metric_prompt": "",
+                    },
+                    {
+                        "id": "b2",
+                        "improved": "Engineered a Python pipeline to predict customer churn across subscription tiers.",
+                        "rationale": "Preserved purpose.",
+                        "needs_metric_confirmation": True,
+                        "metric_prompt": "",
+                    },
+                ]
+            }
+
+    confirmations_state.github_extracted_facts = {
+        "sq_metric_b1": {
+            "repo_url": "https://github.com/alex/sales-dash",
+            "bullet_ids": ["b1"],
+            "verified_facts": ["1,173 records", "9 columns"],
+            "repo_metrics": ["1,173 records", "9 columns"],
+            "purpose": "Uncovered regional profit leaks across retail categories",
+        }
+    }
+    rewrites = generate_bullet_rewrites(
+        at.session_state.parsed_resume,
+        ollama_client=_FormulaLLM(),  # type: ignore[arg-type]
+        model="openai/gpt-oss-120b",
+        confirmations=confirmations_state,
+    )
+    assert captured_user_prompts
+    assert "Uncovered regional profit leaks" in captured_user_prompts[0]
+    assert "1,173 records" in captured_user_prompts[0]
+    assert "1,173 records" in rewrites[0].improved
+    assert "9 columns" in rewrites[0].improved
+    assert 15 <= len(rewrites[0].improved.split()) <= 25

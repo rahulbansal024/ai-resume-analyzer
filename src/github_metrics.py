@@ -87,6 +87,7 @@ class GitHubRepoMetrics:
     repo_metrics: list[str] = field(default_factory=list)
     verified_facts: list[str] = field(default_factory=list)
     summary_metric: str = ""
+    purpose: str = ""
     files_scanned: list[str] = field(default_factory=list)
     error: str = ""
 
@@ -110,6 +111,7 @@ class GitHubRepoMetrics:
             "repo_metrics": list(self.repo_metrics),
             "verified_facts": list(self.verified_facts),
             "summary_metric": self.summary_metric,
+            "purpose": self.purpose,
             "files_scanned": list(self.files_scanned),
             "error": self.error,
         }
@@ -771,6 +773,95 @@ def _detect_tools_from_repo(readme_text: str, file_paths: list[str], primary_lan
     return _dedupe(tools)
 
 
+_PURPOSE_PRIMARY_HEADINGS = (
+    "problem statement",
+    "business problem",
+    "problem",
+    "objective",
+    "objectives",
+    "purpose",
+    "project purpose",
+    "goal",
+    "goals",
+    "business value",
+    "motivation",
+)
+_PURPOSE_SECONDARY_HEADINGS = (
+    "overview",
+    "project overview",
+    "about",
+    "summary",
+    "introduction",
+    "key insights",
+    "insights",
+)
+
+
+def _clean_markdown_prose(raw: str) -> str:
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", raw or "")
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"[`*_>#]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _extract_purpose_from_readme(readme_text: str, description: str = "") -> str:
+    """Extract a concise 1-sentence problem/purpose statement from README sections or repo description."""
+    sections: dict[str, list[str]] = {}
+    current = "_intro"
+    sections[current] = []
+
+    for line in (readme_text or "").splitlines():
+        stripped = line.strip()
+        heading_match = re.match(r"^#{1,6}\s+(.+?)\s*#*$", stripped)
+        if heading_match:
+            current = re.sub(r"[^a-z0-9\s]", "", heading_match.group(1).lower()).strip()
+            sections.setdefault(current, [])
+            continue
+        if not stripped or stripped.startswith(("![", "[![", "---", "```")):
+            continue
+        if stripped.startswith(("- ", "* ", "• ")):
+            # Only treat bulleted insights as prose under Insights/Problem/Objective headings.
+            if any(h in current for h in _PURPOSE_PRIMARY_HEADINGS + ("insight",)):
+                sections.setdefault(current, []).append(stripped.lstrip("-*• "))
+            continue
+        sections.setdefault(current, []).append(stripped)
+
+    def _pick_sentence(chunks: list[str]) -> str:
+        joined = _clean_markdown_prose(" ".join(chunks))
+        if not joined or len(joined.split()) < 5:
+            return ""
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", joined) if len(s.strip().split()) >= 5]
+        if not sentences:
+            return ""
+        best = sentences[0]
+        if len(best) > 190:
+            best = best[:187].rsplit(" ", 1)[0].rstrip(".,;:") + "."
+        elif not best.endswith((".", "!", "?")):
+            best += "."
+        return best
+
+    for heading_group in (_PURPOSE_PRIMARY_HEADINGS, _PURPOSE_SECONDARY_HEADINGS):
+        for key in heading_group:
+            for sec_name, lines in sections.items():
+                if sec_name == key or key in sec_name:
+                    candidate = _pick_sentence(lines)
+                    if candidate:
+                        return candidate
+
+    intro_candidate = _pick_sentence(sections.get("_intro", []))
+    if intro_candidate:
+        return intro_candidate
+
+    desc_clean = _clean_markdown_prose(description)
+    if len(desc_clean.split()) >= 5:
+        if not desc_clean.endswith((".", "!", "?")):
+            desc_clean += "."
+        return desc_clean[:190]
+    return ""
+
+
 def _prioritize_scale_metrics(row_counts: list[str]) -> list[str]:
     """Keep largest primary dataset scale metrics and drop tiny dimension counts when large ones exist."""
     deduped = _dedupe(row_counts)
@@ -1018,6 +1109,7 @@ def fetch_github_repo_metrics(
     metrics.ml_scores = _dedupe(metrics.ml_scores)
     metrics.scale_metrics = _dedupe(metrics.scale_metrics)
     metrics.tools_detected = _detect_tools_from_repo(readme_text, all_paths, metrics.language)
+    metrics.purpose = _extract_purpose_from_readme(readme_text, metrics.description)
 
     # repo_metrics holds crisp individual verified tokens (e.g. ["1,173 records", "9 columns", ...])
     if not repo_metric_items:
