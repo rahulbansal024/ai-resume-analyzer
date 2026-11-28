@@ -281,8 +281,8 @@ def test_preserves_exact_role_titles_dates_and_merges_wrapped_pdf_bullets() -> N
         rewrites=rewrites,
         confirmations=confirmations,
     )
-    # Exact company, title, and dates preserved verbatim; Tools used line appended cleanly at bottom
-    assert content.experience_bullets[0] == "Data Analyst Intern | Tech Solutions Pvt. Ltd. | Jan 2024 - Jun 2024"
+    # Exact company, title, and en-dash dates preserved; Tools used line appended cleanly at bottom
+    assert content.experience_bullets[0] == "Data Analyst Intern | Tech Solutions Pvt. Ltd. | Jan 2024 – Jun 2024"
     assert all(b.startswith("• ") for b in content.experience_bullets[1:-1])
     assert content.experience_bullets[-1].startswith("Tools used:")
     assert not any(b.strip() in {"duplicates.", "segment insights."} for b in content.experience_bullets)
@@ -1075,7 +1075,7 @@ def test_ats_structure_third_person_summary_categorized_skills_project_headers_a
     skills_joined = "\n".join(opt.categorized_skills)
     assert "BI & Visualization:" in skills_joined
     assert "Databases & SQL:" in skills_joined
-    assert "Programming & Analysis:" in skills_joined
+    assert "Programming & Data Analysis:" in skills_joined
     assert "Tools & Collaboration:" in skills_joined
     assert "CTEs" in skills_joined
     assert "CTES" not in skills_joined
@@ -1108,3 +1108,81 @@ def test_ats_structure_third_person_summary_categorized_skills_project_headers_a
         assert pdf_doc.page_count == 1
     finally:
         pdf_doc.close()
+
+
+def test_role_mirroring_acronym_expansion_en_dash_and_skill_crosscheck() -> None:
+    import docx
+
+    from src.analysis.resume_improver import generate_tailored_summary
+    from src.analysis.role_profiles import build_default_role_jd
+
+    jd = build_default_role_jd("Data Analyst")
+    resume = ParsedResume(
+        filename="candidate.docx",
+        file_type="docx",
+        raw_text="",
+        cleaned_text="MCA student with $8.20/10$ CGPA, skilled in EDA, SQL, KPIs, and Python.",
+        sections={
+            "summary": ["Analytical MCA student skilled in EDA and SQL dashboards with $8.20/10$ CGPA."],
+            "skills": ["Power BI, MySQL (Joins, CTES), Python (Pandas), Statistical, Docker"],
+            "experience": [
+                "Analytics Intern | FinCorp Pvt. Ltd. | Jun 2026 - Sep 2026",
+                "• Automated weekly KPIs tracking dashboards in Power BI and ran EDA in Python.",
+                "• Built revenue queries using CTEs and Joins in MySQL; second KPI report reduced manual work by 20%.",
+            ],
+            "projects": [
+                "Global Sales Performance Dashboard | https://github.com/rahulbansal024/Global-Sales-Performance-Dashboard",
+                "• Integrated MySQL, Excel, and Power BI to track regional sales and revenue KPIs.",
+            ],
+            "education": ["MCA (AI & Data Science), 2024 - 2026"],
+        },
+        detected_headings=["summary", "skills", "experience", "projects", "education"],
+        contact=ContactInfo(
+            name="Rahul Bansal",
+            emails=["rahul@example.com"],
+            phones=["9876543210"],
+            linkedin_urls=["https://linkedin.com/in/rahulbansal"],
+            github_urls=["https://github.com/rahulbansal024"],
+        ),
+        layout=ResumeLayoutStats(),
+    )
+
+    summary_text = generate_tailored_summary(resume, jd, ["Power BI", "MySQL", "Python"])
+    opt = build_optimized_resume_content(
+        resume=resume,
+        jd=jd,
+        job_match=None,
+        rewrites=[],
+        confirmations=UserConfirmations(),
+        summary_text=summary_text,
+    )
+
+    first_sentence = opt.summary.split(".", 1)[0]
+    assert "data analyst" in first_sentence.lower()
+    assert "$" not in opt.summary
+    assert "8.20/10" in opt.summary
+    assert "mCA" not in opt.summary
+
+    full_resume_text = "\n".join(
+        [opt.summary, *opt.experience_bullets, *opt.internship_bullets, *opt.project_bullets]
+    )
+    assert "Exploratory Data Analysis (EDA)" in full_resume_text
+    assert "Key Performance Indicators (KPIs)" in full_resume_text
+    assert "Common Table Expressions (CTEs)" in full_resume_text
+    # Ensure acronyms only expanded on first mention, not every occurrence
+    assert full_resume_text.count("Key Performance Indicators (KPIs)") == 1
+
+    assert "Data Analyst" in first_sentence
+    assert "Analytics Intern | FinCorp Pvt. Ltd. | Jun 2026 – Sep 2026" in opt.experience_bullets
+    assert "MCA (AI & Data Science), 2024 – 2026" in opt.education_lines
+    assert any(ln.startswith("Tools used:") for ln in opt.experience_bullets)
+    assert any("Programming & Data Analysis:" in c for c in opt.categorized_skills)
+    assert "Docker" in opt.unshown_skills
+    assert "Power BI" not in opt.unshown_skills
+
+    docx_bytes = generate_ats_docx(opt)
+    doc = docx.Document(io.BytesIO(docx_bytes))
+    for sec in doc.sections:
+        assert not any(p.text.strip() for p in sec.header.paragraphs)
+        assert not any(p.text.strip() for p in sec.footer.paragraphs)
+    assert doc.paragraphs[1].text.startswith("rahul@example.com | 9876543210")

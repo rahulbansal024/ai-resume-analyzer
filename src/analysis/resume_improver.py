@@ -726,6 +726,42 @@ def clean_summary_text(text: str) -> str:
     return cleaned
 
 
+def inject_target_role_in_first_sentence(summary: str, target_role: str) -> str:
+    """Mirror exact Target Job Role naturally into the first sentence of the Professional Summary."""
+    text = clean_summary_text(summary)
+    role = re.sub(r"\s+", " ", (target_role or "").strip())
+    if not text or not role:
+        return text
+
+    sentences = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)
+    first_sent = sentences[0]
+    rest = sentences[1] if len(sentences) > 1 else ""
+    if re.search(rf"\b{re.escape(role)}\b", first_sent, re.I):
+        return text
+
+    first_no_dot = first_sent.rstrip(".!?")
+    # Preserve acronyms like MCA/AI/SQL instead of lowercasing their initial letter
+    tail_lowered = (
+        first_no_dot[0].lower() + first_no_dot[1:]
+        if len(first_no_dot) > 1 and first_no_dot[1].islower()
+        else first_no_dot
+    )
+    if re.search(r"\bcandidate\b", first_no_dot, re.I):
+        updated_first = re.sub(
+            r"\bcandidate\b",
+            f"candidate targeting {role} roles",
+            first_no_dot,
+            count=1,
+            flags=re.I,
+        )
+    elif re.match(r"^(?:Aspiring|Analytical|Detail-oriented|Motivated|Results-driven)\b", first_no_dot, re.I):
+        updated_first = f"{role} professional — {tail_lowered}"
+    else:
+        updated_first = f"{role} candidate: {tail_lowered}"
+    updated_first = updated_first.rstrip(".!?") + "."
+    return f"{updated_first} {rest}".strip() if rest else updated_first
+
+
 def generate_tailored_summary(
     resume: ParsedResume,
     jd: ParsedJobDescription | None,
@@ -735,6 +771,7 @@ def generate_tailored_summary(
 ) -> str:
     """Create a concise, factual 2-3 sentence third-person summary using only verified user facts."""
     current_summary = " ".join(resume.sections.get("summary", []))
+    target_role = jd.job_title.strip() if jd and jd.job_title else ""
     exp_lines = (
         resume.sections.get("experience", [])[:5]
         + resume.sections.get("internships", [])[:3]
@@ -752,22 +789,24 @@ def generate_tailored_summary(
         try:
             data = ollama_client.chat_json(model=model, system_prompt=sys_prompt, user_prompt=user_prompt)
             candidate = clean_summary_text(str(data.get("summary", "")).strip())
+            if target_role:
+                candidate = inject_target_role_in_first_sentence(candidate, target_role)
             if candidate and not contains_unverified_numbers(clean_summary_text(resume.cleaned_text), candidate):
                 return candidate
         except OllamaError:
             pass
 
     if current_summary:
-        return clean_summary_text(current_summary)
+        cleaned = clean_summary_text(current_summary)
+        return inject_target_role_in_first_sentence(cleaned, target_role) if target_role else cleaned
 
     skills_preview = ", ".join(verified_skills[:6])
-    role_part = f" targeting {jd.job_title} roles" if jd and jd.job_title else ""
+    role_label = target_role or "Analytics"
     if skills_preview:
         return clean_summary_text(
-            f"{jd.job_title if jd and jd.job_title else 'Analytics'} candidate with hands-on experience "
-            f"delivering data solutions using {skills_preview}."
+            f"{role_label} candidate with hands-on experience delivering technical solutions using {skills_preview}."
         )
-    return clean_summary_text(f"Technical candidate{role_part} with verified academic and project execution.")
+    return clean_summary_text(f"{role_label} candidate with verified academic and project execution.")
 
 
 PLACEMENT_CLUES: dict[str, tuple[str, ...]] = {

@@ -13,7 +13,11 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
-from src.analysis.resume_improver import apply_verified_metric_to_bullet, clean_summary_text
+from src.analysis.resume_improver import (
+    apply_verified_metric_to_bullet,
+    clean_summary_text,
+    inject_target_role_in_first_sentence,
+)
 from src.models import (
     BulletRewrite,
     GrammarIssue,
@@ -31,10 +35,12 @@ from src.utils.text_utils import (
     URL_RE,
     deduplicate_preserve_order,
     ensure_https_url,
+    expand_ats_acronyms_first_mention,
     is_bullet_line,
     is_github_profile_url,
     is_project_deployment_url,
     is_role_or_project_header,
+    normalize_date_ranges_en_dash,
     normalize_skill,
     skill_in_text,
     split_skills_outside_parens,
@@ -91,7 +97,7 @@ def categorize_skills_for_ats(skills: list[str]) -> list[str]:
     buckets: dict[str, list[str]] = {
         "BI & Visualization": [],
         "Databases & SQL": [],
-        "Programming & Analysis": [],
+        "Programming & Data Analysis": [],
         "Tools & Collaboration": [],
     }
 
@@ -125,16 +131,41 @@ def categorize_skills_for_ats(skills: list[str]) -> list[str]:
         elif any(k in low for k in sql_kw) and not base.startswith(("python", "java", "c++")):
             buckets["Databases & SQL"].append(cleaned)
         elif any(k in low for k in prog_kw) or base in {"r", "c"}:
-            buckets["Programming & Analysis"].append(cleaned)
+            buckets["Programming & Data Analysis"].append(cleaned)
         else:
             buckets["Tools & Collaboration"].append(cleaned)
 
     lines: list[str] = []
-    for cat in ("BI & Visualization", "Databases & SQL", "Programming & Analysis", "Tools & Collaboration"):
+    for cat in ("BI & Visualization", "Databases & SQL", "Programming & Data Analysis", "Tools & Collaboration"):
         items = deduplicate_preserve_order(buckets[cat])
         if items:
             lines.append(f"{cat}: {', '.join(items)}")
     return lines
+
+
+def cross_check_skills_against_bullets(
+    skills: list[str],
+    experience_bullets: list[str],
+    internship_bullets: list[str],
+    project_bullets: list[str],
+) -> dict[str, list[str]]:
+    """Cross-check whether each skill in SKILLS is contextually evidenced in Experience/Projects bullets or Tools used."""
+    evidence_blob = " ".join(experience_bullets + internship_bullets + project_bullets).lower()
+    demonstrated: list[str] = []
+    undemonstrated: list[str] = []
+    for sk in skills:
+        base_sk = sk.split("(", 1)[0].strip()
+        if skill_in_text(base_sk, evidence_blob)[0] or skill_in_text(sk, evidence_blob)[0]:
+            demonstrated.append(sk)
+        else:
+            # Check inner parenthetical tokens (e.g., "Pandas", "MySQL")
+            inner_m = re.search(r"\(([^)]+)\)", sk)
+            inner_tokens = split_skills_outside_parens(inner_m.group(1)) if inner_m else []
+            if inner_tokens and any(skill_in_text(t, evidence_blob)[0] for t in inner_tokens):
+                demonstrated.append(sk)
+            else:
+                undemonstrated.append(sk)
+    return {"demonstrated": demonstrated, "undemonstrated": undemonstrated}
 
 
 def extract_verified_skills(
@@ -761,7 +792,12 @@ def build_optimized_resume_content(
     accepted_grammar = {orig.lower() for orig in confirmations.accepted_grammar_originals}
     if final_summary and g_issues:
         final_summary = _apply_grammar_fixes(final_summary, g_issues, accepted_grammar)
-    final_summary = clean_summary_text(final_summary)
+    seen_acronyms: set[str] = set()
+    if confirmations.accepted_summary and final_summary:
+        final_summary = clean_summary_text(final_summary)
+        if jd and jd.job_title:
+            final_summary = inject_target_role_in_first_sentence(final_summary, jd.job_title)
+        final_summary = expand_ats_acronyms_first_mention(final_summary, seen_acronyms)
 
     skills = extract_verified_skills(resume, job_match, jd, confirmations)
     categorized_skills = categorize_skills_for_ats(skills)
@@ -839,12 +875,30 @@ def build_optimized_resume_content(
     experience_lines = _append_role_tools_used_lines(experience_lines)
     internship_lines = _append_role_tools_used_lines(internship_lines)
 
+    experience_lines = [
+        normalize_date_ranges_en_dash(expand_ats_acronyms_first_mention(ln, seen_acronyms) if is_bullet_line(ln) else ln)
+        for ln in experience_lines
+    ]
+    internship_lines = [
+        normalize_date_ranges_en_dash(expand_ats_acronyms_first_mention(ln, seen_acronyms) if is_bullet_line(ln) else ln)
+        for ln in internship_lines
+    ]
+    project_lines = [
+        expand_ats_acronyms_first_mention(ln, seen_acronyms) if is_bullet_line(ln) else ln
+        for ln in project_lines
+    ]
+    education_lines = [normalize_date_ranges_en_dash(ln) for ln in education_lines]
+    certifications_lines = [normalize_date_ranges_en_dash(ln) for ln in certifications_lines]
+
+    skill_check = cross_check_skills_against_bullets(skills, experience_lines, internship_lines, project_lines)
+
     return OptimizedResumeContent(
         header_name=header_name,
         contact_line=contact_line,
         summary=final_summary,
         skills=skills,
         categorized_skills=categorized_skills,
+        unshown_skills=skill_check["undemonstrated"],
         experience_bullets=experience_lines,
         project_bullets=project_lines,
         internship_bullets=internship_lines,

@@ -87,6 +87,7 @@ def build_bullet_rewrite_prompt(
         "- Strict Length Limit: keep EVERY rewritten bullet strictly 18–25 words (1.5–2 lines, single crisp sentence).\n"
         "- Remove filler phrases like 'worked on', 'responsible for', 'helped with', 'in order to', or 'various'.\n"
         "- NEVER include raw filenames (.csv, .sql, .py, .ipynb) or nested parentheses in any bullet.\n"
+        "- Expand key acronyms on first mention when present: 'Exploratory Data Analysis (EDA)', 'Key Performance Indicators (KPIs)', 'Common Table Expressions (CTEs)'.\n"
         "- If project_purpose is provided for a bullet, weave the real-world problem/purpose naturally alongside the technical stack.\n"
         "- Strict One-Metric-Per-Bullet rule: use the single verified_metric provided for that bullet ID only once; NEVER repeat the same metric across two bullets or twice inside the same sentence.\n"
         "- Always write metrics using exact digits from verified_metric / repo_metrics (e.g., '11 analytical SQL queries', NEVER 'eleven') and NEVER guess dataset sizes from memory.\n"
@@ -140,13 +141,16 @@ def build_tailored_summary_prompt(
     required_skills: list[str],
 ) -> tuple[str, str]:
     """Build prompts for a concise, honest, third-person 2-3 sentence professional summary."""
+    role_target = (job_title or "Target Role").strip()
     system_prompt = (
         HONESTY_SYSTEM_RULES
         + "\nWrite a concise 2-3 sentence ATS-friendly professional summary using ONLY the verified skills and experience provided.\n"
-        "- STRICT THIRD-PERSON STYLE: NEVER use first-person pronouns ('I', 'my', 'me', 'mine', 'we', 'our', 'where I').\n"
-        "- Open directly with core role/degree identity + concrete technical execution + business value "
-        "(e.g., 'MCA (AI & Data Science) candidate with hands-on experience building interactive Power BI dashboards, automating SQL/Python data pipelines...').\n"
-        "- NEVER wrap numbers, GPAs, or percentages in LaTeX '$' symbols (write '8.20/10', NEVER '$8.20/10$')."
+        + f"- EXACT ROLE MIRRORING: Include the exact Target Job Role '{role_target}' naturally inside the VERY FIRST sentence.\n"
+        + "- STRICT THIRD-PERSON STYLE: NEVER use first-person pronouns ('I', 'my', 'me', 'mine', 'we', 'our', 'where I').\n"
+        + "- Open directly with core role/degree identity + concrete technical execution + business value "
+        + "(e.g., 'MCA (AI & Data Science) Data Analyst candidate with hands-on experience building interactive Power BI dashboards, automating SQL/Python data pipelines...').\n"
+        + "- Expand acronyms on first mention: Exploratory Data Analysis (EDA), Key Performance Indicators (KPIs), Common Table Expressions (CTEs).\n"
+        + "- NEVER wrap numbers, GPAs, or percentages in LaTeX '$' symbols (write '8.20/10', NEVER '$8.20/10$')."
     )
     user_prompt = f"""Target Job Title: {job_title or 'Target Role'}
 Verified Skills (ONLY mention skills from this list or the experience lines): {", ".join(verified_skills[:20])}

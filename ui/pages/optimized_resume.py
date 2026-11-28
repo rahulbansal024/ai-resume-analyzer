@@ -194,6 +194,11 @@ def render_optimized_resume() -> None:
             f"**Role/Job Match:** `{comp.original_match.total_score:.1f}` → "
             f"`{comp.optimized_match.total_score:.1f}` ({comp.match_delta:+.1f} pts)"
         )
+    if getattr(draft, "unshown_skills", None):
+        st.caption(
+            "Contextual Skills Check — skills listed in SKILLS not yet referenced in Experience/Projects bullets: "
+            + ", ".join(draft.unshown_skills[:8])
+        )
 
     b1, b2 = st.columns(2)
     with b1:

@@ -233,6 +233,7 @@ class OptimizedResumeContent:
     summary: str = ""
     skills: list[str] = field(default_factory=list)
     categorized_skills: list[str] = field(default_factory=list)
+    unshown_skills: list[str] = field(default_factory=list)
     experience_bullets: list[str] = field(default_factory=list)
     project_bullets: list[str] = field(default_factory=list)
     internship_bullets: list[str] = field(default_factory=list)

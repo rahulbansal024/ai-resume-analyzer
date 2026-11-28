@@ -267,6 +267,6 @@ def test_smart_questions_collect_factual_details_without_invention() -> None:
     assert "B.Tech in Computer Science (2025)" in content.education_lines
     assert any("Google Data Analytics Certificate" in c for c in content.certifications_lines)
     assert any("Campus Analytics Challenge 2025" in a for a in content.additional_sections.get("ACHIEVEMENTS", []))
-    assert any("12 KPIs across 30,000 rows" in p for p in content.project_bullets)
+    assert any("12 Key Performance Indicators (KPIs) across 30,000 rows" in p for p in content.project_bullets)
     assert "Docker" not in content.skills
 

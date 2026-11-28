@@ -573,3 +573,75 @@ def deduplicate_preserve_order(items: Iterable[str]) -> list[str]:
             seen.add(key)
             result.append(cleaned)
     return result
+
+
+_DATE_RANGE_HYPHEN_RE = re.compile(
+    r"((?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+)?(?:19|20)\d{2}|\b\d{1,2}/(?:19|20)\d{2})"
+    r"\s*[-–—]{1,2}\s*"
+    r"((?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+)?(?:19|20)\d{2}|\b\d{1,2}/(?:19|20)\d{2}|present|current|now|ongoing)\b",
+    re.I,
+)
+
+
+def normalize_date_ranges_en_dash(text: str) -> str:
+    """Normalize date range hyphens into clean ' – ' (en-dash), e.g. 'Jun 2026 – Sep 2026'."""
+    if not text:
+        return ""
+    return _DATE_RANGE_HYPHEN_RE.sub(lambda m: f"{m.group(1)} \u2013 {m.group(2)}", text)
+
+
+_ACRONYM_EXPANSIONS: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
+    (
+        "eda",
+        re.compile(r"\bEDA\b"),
+        "exploratory data analysis",
+        "Exploratory Data Analysis (EDA)",
+    ),
+    (
+        "kpi",
+        re.compile(r"\bKPIs?\b", re.I),
+        "key performance indicator",
+        "__KPI_MATCH__",
+    ),
+    (
+        "cte",
+        re.compile(r"\bCTEs?\b", re.I),
+        "common table expression",
+        "__CTE_MATCH__",
+    ),
+)
+
+
+def expand_ats_acronyms_first_mention(text: str, seen: set[str] | None = None) -> str:
+    """Expand EDA, KPI/KPIs, and CTE/CTEs on their first occurrence across resume prose."""
+    if not text:
+        return ""
+    tracker = seen if seen is not None else set()
+    updated = text
+
+    for key, pat, full_low, template in _ACRONYM_EXPANSIONS:
+        if key in tracker:
+            continue
+        if full_low in updated.lower():
+            tracker.add(key)
+            continue
+        match = pat.search(updated)
+        if not match:
+            continue
+        tok = match.group(0)
+        # Skip parenthesized already-expanded tokens like "(EDA)" or "(KPIs)"
+        before = updated[: match.start()]
+        after = updated[match.end() :]
+        if before.endswith("(") and after.startswith(")"):
+            tracker.add(key)
+            continue
+        if template == "__KPI_MATCH__":
+            expanded = "Key Performance Indicators (KPIs)" if tok.lower().endswith("s") else "Key Performance Indicator (KPI)"
+        elif template == "__CTE_MATCH__":
+            expanded = "Common Table Expressions (CTEs)" if tok.lower().endswith("s") else "Common Table Expression (CTE)"
+        else:
+            expanded = template
+        updated = f"{before}{expanded}{after}"
+        tracker.add(key)
+
+    return updated

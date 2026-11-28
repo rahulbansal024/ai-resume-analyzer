@@ -181,5 +181,5 @@ def test_project_metrics_flow_and_export_center_pdf_docx() -> None:
 
     parsed_docx = parse_resume("exported.docx", docx_bytes)
     parsed_pdf = parse_resume("exported.pdf", pdf_bytes)
-    assert "45,000 sales rows across 6 KPI dashboards" in parsed_docx.cleaned_text
-    assert "45,000 sales rows across 6 KPI dashboards" in parsed_pdf.cleaned_text
+    assert "45,000 sales rows across 6 Key Performance Indicator (KPI) dashboards" in parsed_docx.cleaned_text
+    assert "45,000 sales rows across 6 Key Performance Indicator (KPI) dashboards" in parsed_pdf.cleaned_text
