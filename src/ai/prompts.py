@@ -84,6 +84,7 @@ def build_bullet_rewrite_prompt(
         "- Remove filler phrases like 'worked on', 'responsible for', 'helped with', 'in order to', or 'various'.\n"
         "- NEVER include raw filenames (.csv, .sql, .py, .ipynb) or nested parentheses in any bullet.\n"
         "- Strict One-Metric-Per-Bullet rule: use the single verified_metric provided for that bullet ID only once; NEVER repeat the same metric across two bullets.\n"
+        "- If verified_metric contains dataset row/column counts (e.g., '1,173 records across 9 columns') or SQL counts, weave EVERY provided verified number naturally into the rewritten bullet(s) without changing the numbers.\n"
         "- If verified_metric is empty and the original bullet lacks numbers, improve it using truthful descriptive impact instead of inventing numbers, "
         "and set needs_metric_confirmation=true with a short metric_prompt.\n"
         "- NEVER insert a keyword from target_keywords unless the original bullet already describes that work."

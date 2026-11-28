@@ -46,6 +46,7 @@ def init_state() -> None:
         "smart_questions": None,
         "missing_metric_entries": [],
         "missing_links": None,
+        "discovered_projects": None,
         "github_repo_urls": {},
         "github_extracted_facts": {},
         "confirmations": UserConfirmations(),
@@ -111,6 +112,7 @@ def reset_downstream_analysis() -> None:
     st.session_state.smart_questions = None
     st.session_state.missing_metric_entries = []
     st.session_state.missing_links = None
+    st.session_state.discovered_projects = None
     st.session_state.github_repo_urls = {}
     st.session_state.github_extracted_facts = {}
     st.session_state.confirmations = UserConfirmations()
@@ -157,6 +159,7 @@ def reset_all_session() -> None:
     st.session_state.jd_raw_text = ""
     st.session_state.missing_metric_entries = []
     st.session_state.missing_links = None
+    st.session_state.discovered_projects = None
     st.session_state.github_repo_urls = {}
     st.session_state.github_extracted_facts = {}
     st.session_state.confirmations = UserConfirmations()

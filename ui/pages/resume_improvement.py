@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from src.analysis.ats_analyzer import evaluate_ats
+from src.analysis.ats_analyzer import auto_discover_and_enrich_projects, evaluate_ats
 from src.analysis.job_matcher import analyze_job_match
 from src.analysis.resume_improver import (
     apply_verified_metric_to_bullet,
@@ -45,6 +45,18 @@ def render_resume_improvement() -> None:
     else:
         mode_label = "Rule-Based Mode"
     confirmations = st.session_state.confirmations
+
+    if st.session_state.get("discovered_projects") is None:
+        discovered = auto_discover_and_enrich_projects(
+            resume,
+            missing_entries=st.session_state.get("missing_metric_entries"),
+            confirmations=confirmations,
+            fetch_metrics=True,
+        )
+        st.session_state.discovered_projects = discovered
+        st.session_state.github_extracted_facts = dict(confirmations.github_extracted_facts)
+        st.session_state.github_repo_urls = dict(confirmations.github_repo_urls)
+        st.session_state.confirmations = confirmations
 
     if st.button(f"Generate / Refresh AI Optimization ({mode_label})", type="primary") or not st.session_state.generated_summary:
         client = get_ollama_client() if active_model else None
@@ -91,6 +103,29 @@ def render_resume_improvement() -> None:
     grammar_issues = st.session_state.grammar_issues or []
     rewrites = st.session_state.bullet_rewrites or []
     placements = st.session_state.keyword_placements or []
+
+    # Visible Extracted GitHub Metrics verification box
+    extracted_facts_items = [
+        payload
+        for payload in (confirmations.github_extracted_facts or {}).values()
+        if isinstance(payload, dict)
+        and not payload.get("error")
+        and (payload.get("repo_metrics") or payload.get("verified_facts"))
+    ]
+    if extracted_facts_items:
+        with st.container(border=True):
+            st.markdown("### 📊 Extracted GitHub Metrics")
+            st.caption("Strictly verified facts and dataset/SQL counts pulled from your linked GitHub repositories:")
+            seen_repo_urls: set[str] = set()
+            for payload in extracted_facts_items:
+                repo_url = str(payload.get("repo_url") or "")
+                if repo_url in seen_repo_urls:
+                    continue
+                seen_repo_urls.add(repo_url)
+                proj_label = str(payload.get("entry_title") or payload.get("repo") or "Project").strip()
+                metrics_list = list(payload.get("repo_metrics") or payload.get("verified_facts") or [])
+                metrics_str = " • ".join(metrics_list)
+                st.markdown(f"- **{proj_label}** ([{repo_url}]({repo_url})): {metrics_str}")
 
     # A. Summary
     st.subheader("A. Tailored Professional Summary (Before vs. After)")

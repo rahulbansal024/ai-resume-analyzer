@@ -23,7 +23,7 @@ from src.generators.resume_builder import (
 )
 from src.github_metrics import fetch_github_repo_metrics, parse_github_repo_url
 from src.models import ContactInfo, ParsedJobDescription, ParsedResume, ResumeLayoutStats, UserConfirmations
-from src.parsers.resume_parser import parse_resume
+from src.parsers.resume_parser import detect_missing_links, parse_resume
 from src.utils.text_utils import extract_hard_metrics, has_measurable_metric, split_skills_outside_parens
 
 
@@ -473,3 +473,146 @@ def test_missing_links_prompted_in_step6_and_injected_into_step9_and_step10(monk
     assert "https://linkedin.com/in/rahulbansal" in uris
     assert "https://github.com/rahulbansal024" in uris
     assert "https://github.com/rahulbansal024/sales-bi" in uris
+
+
+def test_rejoin_wrapped_urls_and_strip_stray_slug() -> None:
+    from src.utils.text_utils import clean_text, extract_github_repo_urls
+
+    raw = (
+        "Projects\n"
+        "Global Sales Performance Dashboard | github.com/rahulbansal024/Global-Sales-Performance-\n"
+        "Dashboard\n"
+        "• Built interactive Power BI dashboard."
+    )
+    cleaned = clean_text(raw)
+    assert "github.com/rahulbansal024/Global-Sales-Performance-Dashboard" in cleaned
+    # Stray continuation line "Dashboard" alone must not remain as a standalone line
+    assert "\nDashboard\n" not in cleaned
+    assert extract_github_repo_urls(cleaned) == [
+        "https://github.com/rahulbansal024/Global-Sales-Performance-Dashboard"
+    ]
+
+
+def test_auto_discovery_rate_limit_fallback_xlsx_and_post_llm_guarantee() -> None:
+    import io
+    import zipfile
+
+    from src.analysis.ats_analyzer import auto_discover_and_enrich_projects
+    from src.github_metrics import discover_github_repos_for_user, fetch_github_repo_metrics, fuzzy_match_project_to_repo
+
+    # Build a minimal valid 1,174-row (1 header + 1,173 data rows) x 9-col XLSX in memory
+    rows_xml = ['<row r="1">' + "".join(f'<c r="{chr(65 + c)}1" t="inlineStr"><is><t>Col{c}</t></is></c>' for c in range(9)) + "</row>"]
+    for r in range(2, 1175):
+        rows_xml.append(f'<row r="{r}"><c r="A{r}"><v>{r}</v></c><c r="I{r}"><v>10</v></c></row>')
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(rows_xml)}</sheetData>'
+        '</worksheet>'
+    )
+    xlsx_buf = io.BytesIO()
+    with zipfile.ZipFile(xlsx_buf, "w") as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    xlsx_bytes = xlsx_buf.getvalue()
+
+    class _FakeResp:
+        def __init__(self, status_code: int, json_data=None, text_data: str = "", content_bytes: bytes | None = None):
+            self.status_code = status_code
+            self._json = json_data
+            self.text = text_data
+            self._bytes = content_bytes if content_bytes is not None else text_data.encode("utf-8")
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._json
+
+        def iter_content(self, chunk_size: int = 65536):
+            yield self._bytes
+
+    class _RateLimitedGitHubSession:
+        def get(self, url: str, headers=None, params=None, timeout=10, stream=False):
+            # Force 403 rate limit on ALL api.github.com calls to test HTML + raw.githubusercontent.com fallback
+            if "api.github.com" in url:
+                return _FakeResp(403, {"message": "API rate limit exceeded"})
+            if url == "https://github.com/rahulbansal024":
+                return _FakeResp(
+                    200,
+                    text_data='<a href="/rahulbansal024/Global-Sales-Performance-Dashboard" itemprop="name codeRepository">Global-Sales-Performance-Dashboard</a>',
+                )
+            if url == "https://github.com/rahulbansal024/Global-Sales-Performance-Dashboard":
+                return _FakeResp(
+                    200,
+                    text_data='<a href="/rahulbansal024/Global-Sales-Performance-Dashboard/blob/main/data/global_sales.xlsx">xlsx</a>',
+                )
+            if url.endswith("/main/README.md"):
+                return _FakeResp(200, text_data="# Global Sales Performance Dashboard\nPower BI & SQL project.")
+            if url.endswith("/main/data/global_sales.xlsx"):
+                return _FakeResp(200, content_bytes=xlsx_bytes)
+            return _FakeResp(404)
+
+    session = _RateLimitedGitHubSession()
+    repos = discover_github_repos_for_user("rahulbansal024", session=session)  # type: ignore[arg-type]
+    assert len(repos) == 1
+    matched = fuzzy_match_project_to_repo("Global Sales Performance Dashboard (Excel, MySQL, Power BI)", repos)
+    assert matched is not None
+    assert matched["url"] == "https://github.com/rahulbansal024/Global-Sales-Performance-Dashboard"
+
+    metrics = fetch_github_repo_metrics(matched["url"], session=session)  # type: ignore[arg-type]
+    assert metrics.repo_metrics == ["1,173 records", "9 columns"]
+
+    resume = ParsedResume(
+        filename="r.docx",
+        file_type="docx",
+        raw_text="",
+        cleaned_text="",
+        sections={
+            "projects": [
+                "Global Sales Performance Dashboard (Excel, MySQL, Power BI)",
+                "• Built interactive Power BI dashboard for regional sales performance.",
+            ]
+        },
+        detected_headings=["projects"],
+        contact=ContactInfo(
+            name="Rahul Bansal",
+            emails=["rahul@example.com"],
+            github_urls=["https://github.com/rahulbansal024"],
+        ),
+        layout=ResumeLayoutStats(),
+    )
+    confirmations = UserConfirmations()
+    discovered = auto_discover_and_enrich_projects(resume, confirmations=confirmations, session=session)
+    assert len(discovered) == 1
+    assert discovered[0]["url"] == "https://github.com/rahulbansal024/Global-Sales-Performance-Dashboard"
+    assert discovered[0]["repo_metrics"] == ["1,173 records", "9 columns"]
+
+    # Missing-links check must NOT prompt for the auto-discovered project
+    missing = detect_missing_links(resume, discovered_projects=discovered)
+    assert missing["projects_missing_links"] == []
+
+    # Post-LLM guarantee ensures BOTH 1,173 records and 9 columns appear in rewritten bullet
+    class _WeakLLM:
+        def chat_json(self, model, system_prompt, user_prompt, temperature=0.1):
+            return {
+                "rewrites": [
+                    {
+                        "id": "b1",
+                        "improved": "Developed interactive Power BI dashboard for regional sales insights.",
+                        "rationale": "Stronger verb.",
+                        "needs_metric_confirmation": False,
+                        "metric_prompt": "",
+                    }
+                ]
+            }
+
+    rewrites = generate_bullet_rewrites(
+        resume,
+        ollama_client=_WeakLLM(),  # type: ignore[arg-type]
+        model="openai/gpt-oss-120b",
+        confirmations=confirmations,
+    )
+    assert len(rewrites) == 1
+    assert "1,173" in rewrites[0].improved
+    assert "9 columns" in rewrites[0].improved

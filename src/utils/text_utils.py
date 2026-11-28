@@ -178,8 +178,48 @@ NON_METRIC_TECH_RE = re.compile(
 )
 
 
+_WRAPPED_URL_PREFIX_RE = re.compile(
+    r"(?:https?://|www\.|(?:[A-Za-z0-9_.-]+\.)?(?:github\.com|linkedin\.com)/|[A-Za-z0-9_.-]+\.streamlit\.app/)[^\s]*[-/]$",
+    re.I,
+)
+_URL_CONT_SLUG_RE = re.compile(r"^([A-Za-z0-9._-]+)(.*)$")
+
+
+def rejoin_wrapped_urls(text: str) -> str:
+    """Rejoin URLs broken across PDF line wraps ending in '-' or '/' and strip stray slug lines."""
+    if not text:
+        return ""
+    raw_lines = text.splitlines()
+    merged: list[str] = []
+    i = 0
+    while i < len(raw_lines):
+        curr = raw_lines[i]
+        while i + 1 < len(raw_lines) and _WRAPPED_URL_PREFIX_RE.search(curr.strip()):
+            nxt = raw_lines[i + 1].strip()
+            if not nxt:
+                break
+            m = _URL_CONT_SLUG_RE.match(nxt)
+            if not m:
+                break
+            slug, rest = m.group(1), m.group(2).strip()
+            # Avoid accidentally swallowing a real bullet or pipe-delimited next section/header
+            if nxt.startswith(("•", "-", "*")) and len(nxt.split()) >= 4:
+                break
+            curr = f"{curr.rstrip()}{slug}"
+            if rest and not rest.startswith("|"):
+                # Keep trailing non-slug words if any existed on that line
+                raw_lines[i + 1] = rest
+                break
+            if rest.startswith("|"):
+                curr = f"{curr} {rest}".strip()
+            i += 1
+        merged.append(curr)
+        i += 1
+    return "\n".join(merged)
+
+
 def clean_text(text: str) -> str:
-    """Normalize line endings, hidden Unicode characters, and excessive spacing."""
+    """Normalize line endings, rejoin wrapped URLs, and clean excessive spacing."""
     if not text:
         return ""
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -196,7 +236,7 @@ def clean_text(text: str) -> str:
         else:
             blank_streak = 0
             normalized_lines.append(line)
-    return "\n".join(normalized_lines).strip()
+    return rejoin_wrapped_urls("\n".join(normalized_lines).strip())
 
 
 def extract_lines(text: str) -> list[str]:
@@ -365,11 +405,11 @@ def skill_in_text(skill: str, text_lower: str) -> tuple[bool, str]:
 
 
 def extract_github_repo_urls(text: str) -> list[str]:
-    """Return deduplicated github.com/owner/repo URLs found in text."""
+    """Return deduplicated https://github.com/owner/repo URLs found in text."""
     if not text:
         return []
-    cleaned_urls = [u.rstrip(".,;:) ") for u in GITHUB_REPO_RE.findall(text)]
-    return deduplicate_preserve_order(cleaned_urls)
+    cleaned_urls = [ensure_https_url(u) for u in GITHUB_REPO_RE.findall(text)]
+    return deduplicate_preserve_order(u for u in cleaned_urls if u)
 
 
 def extract_hard_metrics(text: str) -> list[str]:

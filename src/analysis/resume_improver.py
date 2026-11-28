@@ -332,6 +332,89 @@ def _resolve_verified_metric_for_bullet(
     return "", ""
 
 
+def _enforce_project_repo_metrics(
+    rewrites: list[BulletRewrite],
+    confirmations: UserConfirmations | None,
+) -> None:
+    """Post-LLM guarantee: ensure every verified metric in project repo_metrics appears in its bullets."""
+    if not confirmations or not confirmations.github_extracted_facts:
+        return
+
+    rw_by_id = {rw.id: rw for rw in rewrites}
+    for payload in confirmations.github_extracted_facts.values():
+        if not isinstance(payload, dict) or payload.get("error"):
+            continue
+        b_ids = [bid for bid in (payload.get("bullet_ids") or []) if bid in rw_by_id]
+        if not b_ids:
+            continue
+        # Respect explicit user-entered numbers when provided for all bullets of this project.
+        if all(
+            (confirmations.metric_inputs.get(bid) or confirmations.smart_question_answers.get(f"sq_metric_{bid}") or "").strip()
+            for bid in b_ids
+        ):
+            continue
+
+        repo_metrics = [
+            strip_raw_filenames(str(m))
+            for m in (payload.get("repo_metrics") or payload.get("verified_facts") or [])
+            if strip_raw_filenames(str(m))
+        ]
+        if not repo_metrics:
+            continue
+        repo_url = str(payload.get("repo_url") or "").strip()
+
+        # Combine adjacent row + column tokens (e.g., "1,173 records" + "9 columns" -> "1,173 records across 9 columns")
+        # when checking/injecting into bullets so phrasing stays concise and natural.
+        combined_metrics: list[str] = []
+        i = 0
+        while i < len(repo_metrics):
+            curr = repo_metrics[i]
+            if (
+                i + 1 < len(repo_metrics)
+                and any(u in curr.lower() for u in ("row", "record", "order", "customer"))
+                and "column" in repo_metrics[i + 1].lower()
+            ):
+                combined_metrics.append(f"{curr} across {repo_metrics[i + 1]}")
+                i += 2
+            else:
+                combined_metrics.append(curr)
+                i += 1
+
+        proj_rws = [rw_by_id[bid] for bid in b_ids]
+        missing_for_proj: list[str] = []
+        for metric in combined_metrics:
+            m_nums = extract_numbers_and_metrics(metric)
+            already_present = any(
+                metric.lower() in rw.improved.lower()
+                or (m_nums and m_nums.issubset(extract_numbers_and_metrics(rw.improved)))
+                for rw in proj_rws
+            )
+            if not already_present:
+                missing_for_proj.append(metric)
+
+        if not missing_for_proj:
+            continue
+
+        # Distribute missing metrics one-per-bullet first; if more metrics remain than unquantified bullets,
+        # combine cleanly with commas on the target bullet rather than chaining repeated prepositions.
+        unquantified_rws = [rw for rw in proj_rws if not has_measurable_metric(rw.improved)]
+        for idx_m, metric in enumerate(missing_for_proj):
+            if idx_m < len(unquantified_rws):
+                target_rw = unquantified_rws[idx_m]
+                target_rw.improved = apply_verified_metric_to_bullet(target_rw.improved, metric)
+            else:
+                target_rw = unquantified_rws[0] if unquantified_rws else proj_rws[0]
+                if not has_measurable_metric(target_rw.improved):
+                    target_rw.improved = apply_verified_metric_to_bullet(target_rw.improved, metric)
+                else:
+                    target_rw.improved = f"{target_rw.improved.rstrip('.')}, with {metric}."
+            target_rw.accepted = True
+            if repo_url and not target_rw.github_metric_source:
+                target_rw.github_metric_source = repo_url
+            if "GitHub" not in target_rw.rationale and repo_url:
+                target_rw.rationale = f"{target_rw.rationale.rstrip('.')} Verified from GitHub ({repo_url})."
+
+
 def generate_bullet_rewrites(
     resume: ParsedResume,
     jd: ParsedJobDescription | None = None,
@@ -458,6 +541,7 @@ def generate_bullet_rewrites(
             )
         )
 
+    _enforce_project_repo_metrics(rewrites, confirmations)
     return rewrites
 
 

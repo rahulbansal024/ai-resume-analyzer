@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from src.analysis.ats_analyzer import evaluate_ats
+from src.analysis.ats_analyzer import auto_discover_and_enrich_projects, evaluate_ats
 from src.analysis.job_matcher import analyze_job_match
 from src.analysis.resume_improver import _collect_section_bullets, generate_bullet_rewrites, generate_smart_questions
 from src.analysis.role_profiles import build_default_role_jd
@@ -201,6 +201,19 @@ def render_smart_questions() -> None:
     if st.session_state.job_match is None:
         st.session_state.job_match = analyze_job_match(resume, effective_jd)
 
+    confirmations = st.session_state.confirmations
+    if st.session_state.get("discovered_projects") is None:
+        discovered = auto_discover_and_enrich_projects(
+            resume,
+            missing_entries=st.session_state.missing_metric_entries,
+            confirmations=confirmations,
+            fetch_metrics=True,
+        )
+        st.session_state.discovered_projects = discovered
+        st.session_state.github_extracted_facts = dict(confirmations.github_extracted_facts)
+        st.session_state.github_repo_urls = dict(confirmations.github_repo_urls)
+        st.session_state.confirmations = confirmations
+
     if st.session_state.bullet_rewrites is None:
         missing_skill_names = [s.skill for s in st.session_state.job_match.missing_skills]
         active_model = get_active_model()
@@ -229,7 +242,7 @@ def render_smart_questions() -> None:
     sq_answers = dict(confirmations.smart_question_answers)
     github_urls = dict(confirmations.github_repo_urls)
 
-    missing_links = detect_missing_links(resume)
+    missing_links = detect_missing_links(resume, discovered_projects=st.session_state.get("discovered_projects"))
     st.session_state.missing_links = missing_links
     if missing_links["has_any_missing"]:
         with st.container(border=True):

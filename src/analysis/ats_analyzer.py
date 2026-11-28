@@ -5,14 +5,23 @@ from __future__ import annotations
 import re
 
 from src.analysis.role_profiles import get_role_profile
+from src.github_metrics import (
+    discover_github_repos_for_user,
+    extract_github_username_from_urls,
+    fetch_github_repo_metrics,
+    fuzzy_match_project_to_repo,
+    parse_github_repo_url,
+)
 from src.models import (
     ATSAudit,
     ATSCriterionScore,
     MissingMetricEntry,
     ParsedJobDescription,
     ParsedResume,
+    UserConfirmations,
 )
 from src.utils.text_utils import (
+    ensure_https_url,
     extract_github_repo_urls,
     has_measurable_metric,
     is_bullet_line,
@@ -171,12 +180,202 @@ def scan_missing_metrics(resume: ParsedResume) -> list[MissingMetricEntry]:
                         bullets=list(entry_bullets),
                         unquantified_bullets=list(unquantified),
                         bullet_ids=b_ids,
-                        github_url=entry_gh or default_github,
+                        github_url=entry_gh or _lookup_link_map_url(resume.link_map, resolved_title) or default_github,
                     )
                 )
                 entry_counter += 1
 
     return flagged_entries
+
+
+def _lookup_link_map_url(link_map: dict[str, str], title: str) -> str:
+    """Return any embedded PDF/DOCX hyperlink URL matching a project title."""
+    if not link_map or not title:
+        return ""
+    low_t = title.strip().lower()
+    for anchor, target in link_map.items():
+        norm = ensure_https_url(target)
+        if not norm or norm.startswith("mailto:") or "linkedin.com" in norm.lower():
+            continue
+        if anchor.lower() == low_t or (len(anchor) >= 4 and (anchor.lower() in low_t or low_t in anchor.lower())):
+            return norm
+    return ""
+
+
+def auto_discover_and_enrich_projects(
+    resume: ParsedResume,
+    missing_entries: list[MissingMetricEntry] | None = None,
+    confirmations: UserConfirmations | None = None,
+    fetch_metrics: bool = True,
+    session=None,
+) -> list[dict]:
+    """Auto-discover GitHub repos from the main profile and extract verified repo_metrics per project."""
+    target_sections = (
+        ("experience", "Experience"),
+        ("internships", "Internships"),
+        ("projects", "Projects"),
+    )
+
+    bullet_id_map: dict[str, str] = {}
+    seen_b: set[str] = set()
+    idx = 1
+    for sec_key, _ in target_sections:
+        for line in resume.sections.get(sec_key, []):
+            cleaned = strip_bullet_prefix(line)
+            if len(cleaned.split()) < 5 or _is_entry_header_line(line):
+                continue
+            low = cleaned.lower()
+            if low in seen_b:
+                continue
+            seen_b.add(low)
+            if sec_key == "projects" and idx <= 12:
+                bullet_id_map[low] = f"b{idx}"
+            idx += 1
+
+    projects_lines = resume.sections.get("projects", [])
+    has_headers = any(_is_entry_header_line(ln) for ln in projects_lines)
+    raw_projects: list[dict] = []
+    cur_title = ""
+    cur_url = ""
+    cur_bullets: list[str] = []
+
+    def _flush_proj() -> None:
+        nonlocal cur_title, cur_url, cur_bullets
+        if cur_title or cur_bullets:
+            clean_t = re.sub(
+                r"\s*\|\s*(?:link|github|repo|demo)\s*$",
+                "",
+                cur_title or (cur_bullets[0][:75] if cur_bullets else ""),
+                flags=re.I,
+            ).strip(" -–—|:")
+            b_ids = [bullet_id_map[b.lower()] for b in cur_bullets if b.lower() in bullet_id_map]
+            resolved_url = cur_url or _lookup_link_map_url(resume.link_map, cur_title or clean_t)
+            raw_projects.append(
+                {
+                    "title": clean_t,
+                    "url": resolved_url,
+                    "bullet_ids": b_ids,
+                    "repo_metrics": [],
+                    "source": "direct" if resolved_url else "",
+                }
+            )
+        cur_title = ""
+        cur_url = ""
+        cur_bullets = []
+
+    for raw_ln in projects_lines:
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        repo_urls = extract_github_repo_urls(ln)
+        if has_headers and _is_entry_header_line(ln):
+            stripped_check = re.sub(
+                r"\b(?:link|github|repo|demo)\b",
+                "",
+                re.sub(r"https?://\S+|github\.com/\S+", "", ln, flags=re.I),
+                flags=re.I,
+            ).strip(" -–—|:")
+            if not stripped_check and repo_urls and (cur_title or cur_bullets):
+                if not cur_url:
+                    cur_url = repo_urls[0]
+                continue
+            if cur_title or cur_bullets:
+                _flush_proj()
+            cur_title = strip_bullet_prefix(ln)
+            cur_url = repo_urls[0] if repo_urls else ""
+            continue
+        cleaned_b = strip_bullet_prefix(ln)
+        if len(cleaned_b.split()) < 4:
+            continue
+        if not has_headers:
+            resolved_u = repo_urls[0] if repo_urls else _lookup_link_map_url(resume.link_map, cleaned_b)
+            raw_projects.append(
+                {
+                    "title": cleaned_b[:75],
+                    "url": resolved_u,
+                    "bullet_ids": [bullet_id_map[cleaned_b.lower()]] if cleaned_b.lower() in bullet_id_map else [],
+                    "repo_metrics": [],
+                    "source": "direct" if resolved_u else "",
+                }
+            )
+        else:
+            if not cur_url and repo_urls:
+                cur_url = repo_urls[0]
+            cur_bullets.append(cleaned_b)
+
+    if cur_title or cur_bullets:
+        _flush_proj()
+
+    user_proj_links = dict(getattr(confirmations, "project_link_inputs", {}) or {}) if confirmations else {}
+    for proj in raw_projects:
+        for u_title, u_url in user_proj_links.items():
+            if u_url and (u_title.lower() in proj["title"].lower() or proj["title"].lower() in u_title.lower()):
+                proj["url"] = ensure_https_url(u_url)
+                proj["source"] = "user"
+                break
+
+    username = extract_github_username_from_urls(
+        list(resume.contact.github_urls)
+        + ([confirmations.profile_github_url] if confirmations and confirmations.profile_github_url else [])
+        + list(resume.link_map.values())
+    )
+    user_repos: list[dict[str, str]] | None = None
+
+    for proj in raw_projects:
+        if not proj["url"] and username:
+            if user_repos is None:
+                user_repos = discover_github_repos_for_user(username, session=session)
+            matched = fuzzy_match_project_to_repo(proj["title"], user_repos)
+            if matched:
+                proj["url"] = matched["url"]
+                proj["source"] = "auto_discovered"
+
+        if fetch_metrics and proj["url"] and parse_github_repo_url(proj["url"]):
+            existing_payload = None
+            if confirmations and confirmations.github_extracted_facts:
+                for p_val in confirmations.github_extracted_facts.values():
+                    if isinstance(p_val, dict) and p_val.get("repo_url") == proj["url"] and not p_val.get("error"):
+                        existing_payload = p_val
+                        break
+            if existing_payload is None:
+                metrics_obj = fetch_github_repo_metrics(proj["url"], session=session)
+                if metrics_obj.error and username and proj["source"] == "direct":
+                    if user_repos is None:
+                        user_repos = discover_github_repos_for_user(username, session=session)
+                    matched = fuzzy_match_project_to_repo(proj["title"], user_repos)
+                    if matched and matched["url"] != proj["url"]:
+                        proj["url"] = matched["url"]
+                        proj["source"] = "auto_discovered"
+                        metrics_obj = fetch_github_repo_metrics(proj["url"], session=session)
+                payload = metrics_obj.to_dict()
+            else:
+                payload = dict(existing_payload)
+
+            proj["repo_metrics"] = list(payload.get("repo_metrics") or payload.get("verified_facts") or [])
+            if confirmations is not None and not payload.get("error") and (proj["repo_metrics"] or payload.get("verified_facts")):
+                b_ids = list(proj["bullet_ids"])
+                payload["bullet_ids"] = b_ids
+                payload["entry_title"] = proj["title"]
+                key = f"sq_metric_{b_ids[0]}" if b_ids else f"proj_{proj['title'][:30]}"
+                extracted = dict(confirmations.github_extracted_facts or {})
+                extracted[key] = payload
+                confirmations.github_extracted_facts = extracted
+                if b_ids:
+                    repo_urls_map = dict(confirmations.github_repo_urls or {})
+                    repo_urls_map.setdefault(key, proj["url"])
+                    confirmations.github_repo_urls = repo_urls_map
+
+    if missing_entries:
+        for entry in missing_entries:
+            if entry.section != "Projects":
+                continue
+            low_e = entry.entry_title.lower()
+            for proj in raw_projects:
+                if proj["url"] and (proj["title"].lower() in low_e or low_e in proj["title"].lower()):
+                    entry.github_url = proj["url"]
+                    break
+
+    return raw_projects
 
 
 def evaluate_ats(

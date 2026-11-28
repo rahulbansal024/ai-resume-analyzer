@@ -1,24 +1,33 @@
-"""Public GitHub REST API extractor for strictly verified, recruiter-ready project facts."""
+"""GitHub repository auto-discovery and verified metric extraction (API + raw/HTML fallback)."""
 
 from __future__ import annotations
 
 import base64
 import csv
+import difflib
 import io
 import json
 import re
+import zipfile
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
+import xml.etree.ElementTree as ET
 
 import requests
 
+from src.config import get_secret
+from src.utils.text_utils import ensure_https_url, is_github_profile_url
+
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_RAW_BASE = "https://raw.githubusercontent.com"
+GITHUB_WEB_BASE = "https://github.com"
 DEFAULT_TIMEOUT_SECONDS = 10
-MAX_CSV_FILES = 5
+MAX_DATA_FILES = 6
 MAX_OTHER_FILES = 8
-MAX_RAW_BYTES = 2_000_000  # 2 MB cap per raw file
+MAX_RAW_BYTES = 3_000_000  # 3 MB cap for text/code files
+MAX_CSV_STREAM_BYTES = 30_000_000  # 30 MB O(1)-memory streaming cap for CSV row counting
+MAX_XLSX_BYTES = 15_000_000  # 15 MB cap for XLSX workbooks
 
 _SKIP_DIR_PARTS = {
     ".git",
@@ -32,13 +41,26 @@ _SKIP_DIR_PARTS = {
     "build",
 }
 
-_HEADERS = {
-    "Accept": "application/vnd.github+json",
-    "User-Agent": "ResumeForge-AI-Metrics-Extractor",
-}
+_RAW_FILENAME_PAREN_RE = re.compile(r"\s*\([^)]*\.(?:csv|xlsx|xls|sql|py|ipynb)\)", re.I)
+_RAW_FILENAME_RE = re.compile(r"\b[\w./-]+\.(?:csv|xlsx|xls|sql|py|ipynb)\b", re.I)
 
-_RAW_FILENAME_PAREN_RE = re.compile(r"\s*\([^)]*\.(?:csv|sql|py|ipynb)\)", re.I)
-_RAW_FILENAME_RE = re.compile(r"\b[\w./-]+\.(?:csv|sql|py|ipynb)\b", re.I)
+
+def _api_headers() -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "ResumeForge-AI-Metrics-Extractor",
+    }
+    token = get_secret("GITHUB_TOKEN", "")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _web_headers() -> dict[str, str]:
+    return {
+        "User-Agent": "Mozilla/5.0 (compatible; ResumeForge-AI/1.0)",
+        "Accept": "text/html,application/xhtml+xml,text/plain,*/*",
+    }
 
 
 @dataclass
@@ -59,6 +81,7 @@ class GitHubRepoMetrics:
     ml_scores: list[str] = field(default_factory=list)
     scale_metrics: list[str] = field(default_factory=list)
     tools_detected: list[str] = field(default_factory=list)
+    repo_metrics: list[str] = field(default_factory=list)
     verified_facts: list[str] = field(default_factory=list)
     summary_metric: str = ""
     files_scanned: list[str] = field(default_factory=list)
@@ -81,6 +104,7 @@ class GitHubRepoMetrics:
             "ml_scores": list(self.ml_scores),
             "scale_metrics": list(self.scale_metrics),
             "tools_detected": list(self.tools_detected),
+            "repo_metrics": list(self.repo_metrics),
             "verified_facts": list(self.verified_facts),
             "summary_metric": self.summary_metric,
             "files_scanned": list(self.files_scanned),
@@ -89,7 +113,7 @@ class GitHubRepoMetrics:
 
 
 def strip_raw_filenames(text: str) -> str:
-    """Remove raw .csv/.sql/.py/.ipynb filenames from human-readable metric phrases."""
+    """Remove raw .csv/.xlsx/.sql/.py/.ipynb filenames from human-readable metric phrases."""
     cleaned = _RAW_FILENAME_PAREN_RE.sub("", text or "")
     cleaned = _RAW_FILENAME_RE.sub("", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;-")
@@ -124,8 +148,160 @@ def normalize_github_repo_url(url: str) -> str:
     """Return canonical https://github.com/owner/repo URL if valid, else cleaned input."""
     parsed = parse_github_repo_url(url)
     if not parsed:
-        return (url or "").strip()
+        return ensure_https_url(url)
     return f"https://github.com/{parsed[0]}/{parsed[1]}"
+
+
+def extract_github_username_from_urls(urls: list[str]) -> str:
+    """Extract the main GitHub username from personal profile URLs (or fallback from any github.com URL)."""
+    for url in urls:
+        norm = ensure_https_url(url)
+        if is_github_profile_url(norm):
+            path_part = norm.split("github.com/", 1)[1].strip("/")
+            return path_part.split("/", 1)[0]
+    for url in urls:
+        parsed = parse_github_repo_url(url)
+        if parsed:
+            return parsed[0]
+    return ""
+
+
+def discover_github_repos_for_user(
+    username: str,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    session: requests.Session | None = None,
+) -> list[dict[str, str]]:
+    """Fetch all public repositories for a GitHub username via API, falling back to HTML scraping."""
+    user = (username or "").strip().strip("/")
+    if not user:
+        return []
+    http = session or requests.Session()
+    repos: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+
+    # 1. Primary: GitHub REST API (/users/{username}/repos?per_page=100)
+    try:
+        resp = http.get(
+            f"{GITHUB_API_BASE}/users/{user}/repos",
+            params={"per_page": 100, "sort": "updated"},
+            headers=_api_headers(),
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            payload = resp.json()
+            if isinstance(payload, list):
+                for item in payload:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or "").strip()
+                    if not name or name.lower() in seen_names:
+                        continue
+                    seen_names.add(name.lower())
+                    repos.append(
+                        {
+                            "name": name,
+                            "url": ensure_https_url(str(item.get("html_url") or f"https://github.com/{user}/{name}")),
+                            "description": str(item.get("description") or "").strip(),
+                            "default_branch": str(item.get("default_branch") or "main").strip(),
+                        }
+                    )
+                if repos:
+                    return repos
+    except (requests.RequestException, ValueError):
+        pass
+
+    # 2. HTML Fallback (zero API rate-limit dependency): https://github.com/{username}?tab=repositories
+    try:
+        html_resp = http.get(
+            f"{GITHUB_WEB_BASE}/{user}",
+            params={"tab": "repositories"},
+            headers=_web_headers(),
+            timeout=timeout,
+        )
+        if html_resp.status_code == 200 and html_resp.text:
+            # Match repository anchors like href="/rahulbansal024/Global-Sales-Performance-Dashboard"
+            pattern = re.compile(
+                rf'href="/{re.escape(user)}/([A-Za-z0-9_.-]+)"',
+                re.I,
+            )
+            reserved = {"followers", "following", "stars", "repositories", "packages", "projects", "sponsors"}
+            for match in pattern.findall(html_resp.text):
+                repo_name = match.strip()
+                if not repo_name or repo_name.lower() in reserved or repo_name.lower() in seen_names:
+                    continue
+                seen_names.add(repo_name.lower())
+                repos.append(
+                    {
+                        "name": repo_name,
+                        "url": f"https://github.com/{user}/{repo_name}",
+                        "description": "",
+                        "default_branch": "main",
+                    }
+                )
+    except requests.RequestException:
+        pass
+
+    return repos
+
+
+_STOP_TOKENS = {
+    "a", "an", "and", "the", "for", "with", "using", "in", "on", "of", "to", "by",
+    "project", "system", "analysis", "app", "application", "link", "github", "repo",
+}
+
+
+def _tokenize_title(text: str) -> list[str]:
+    """Strip parenthetical tool stacks and return meaningful lowercase word tokens."""
+    no_parens = re.sub(r"\([^)]*\)", " ", text or "")
+    no_pipe_links = re.sub(r"\|\s*(?:link|github|repo|demo).*$", "", no_parens, flags=re.I)
+    tokens = re.findall(r"[a-z0-9]+", no_pipe_links.lower())
+    return [t for t in tokens if len(t) >= 2 and t not in _STOP_TOKENS]
+
+
+def fuzzy_match_project_to_repo(
+    project_title: str,
+    repos: list[dict[str, str]],
+) -> dict[str, str] | None:
+    """Fuzzy-match a resume project title against a user's public GitHub repositories."""
+    if not project_title or not repos:
+        return None
+
+    clean_title = re.sub(r"\([^)]*\)", " ", project_title)
+    clean_title = re.sub(r"\|\s*(?:link|github|repo|demo).*$", "", clean_title, flags=re.I)
+    clean_norm = re.sub(r"[^a-z0-9]+", " ", clean_title.lower()).strip()
+    proj_tokens = set(_tokenize_title(project_title))
+    if not proj_tokens:
+        proj_tokens = set(re.findall(r"[a-z0-9]+", clean_norm))
+    if not proj_tokens:
+        return None
+
+    best_repo: dict[str, str] | None = None
+    best_score = 0.0
+
+    for repo in repos:
+        repo_name = str(repo.get("name") or "")
+        repo_desc = str(repo.get("description") or "")
+        repo_norm = re.sub(r"[^a-z0-9]+", " ", repo_name.lower()).strip()
+        repo_tokens = set(_tokenize_title(repo_name))
+        if not repo_tokens:
+            repo_tokens = set(re.findall(r"[a-z0-9]+", repo_norm))
+        desc_tokens = set(_tokenize_title(repo_desc))
+
+        overlap = len(proj_tokens & repo_tokens)
+        union = len(proj_tokens | repo_tokens) or 1
+        jaccard = overlap / union
+        containment = overlap / len(proj_tokens)
+        seq_ratio = difflib.SequenceMatcher(None, clean_norm, repo_norm).ratio()
+        desc_bonus = 0.12 * (len(proj_tokens & desc_tokens) / len(proj_tokens)) if desc_tokens else 0.0
+
+        score = (0.45 * containment) + (0.30 * jaccard) + (0.25 * seq_ratio) + desc_bonus
+        # Require meaningful match so unrelated repos are never attached falsely
+        if overlap >= 2 or seq_ratio >= 0.62 or (overlap == 1 and containment >= 0.75 and seq_ratio >= 0.50):
+            if score > best_score:
+                best_score = score
+                best_repo = repo
+
+    return best_repo if best_score >= 0.45 else None
 
 
 def _dedupe(items: list[str]) -> list[str]:
@@ -238,13 +414,68 @@ def _analyze_csv_content(content: str, truncated: bool) -> tuple[int, int]:
         header = next(reader, None)
         if not header:
             return 0, 0
-        col_count = len(header)
+        col_count = len([h for h in header if h is not None])
         if truncated:
             return 0, col_count
         row_count = sum(1 for row in reader if any(cell.strip() for cell in row))
         return row_count, col_count
     except csv.Error:
         return 0, 0
+
+
+def _col_letters_to_index(letters: str) -> int:
+    idx = 0
+    for ch in letters.upper():
+        if "A" <= ch <= "Z":
+            idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx
+
+
+def _analyze_xlsx_bytes(raw_bytes: bytes) -> tuple[int, int]:
+    """Count verified data rows (excluding header) and columns in an XLSX workbook using stdlib zipfile."""
+    if not raw_bytes:
+        return 0, 0
+    best_rows, best_cols = 0, 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            sheet_names = sorted(
+                n for n in zf.namelist()
+                if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+            )
+            for sname in sheet_names:
+                try:
+                    xml_bytes = zf.read(sname)
+                    root = ET.fromstring(xml_bytes)
+                except (KeyError, ET.ParseError):
+                    continue
+                ns = ""
+                if root.tag.startswith("{"):
+                    ns = root.tag.split("}", 1)[0] + "}"
+                rows_elems = root.findall(f".//{ns}sheetData/{ns}row")
+                non_empty_rows = 0
+                max_col = 0
+                for r_el in rows_elems:
+                    cells = r_el.findall(f"{ns}c")
+                    row_has_val = False
+                    for c_el in cells:
+                        v_el = c_el.find(f"{ns}v")
+                        is_el = c_el.find(f"{ns}is")
+                        if (v_el is not None and v_el.text) or (is_el is not None):
+                            row_has_val = True
+                            ref = c_el.get("r", "")
+                            m_col = re.match(r"([A-Za-z]+)", ref)
+                            if m_col:
+                                max_col = max(max_col, _col_letters_to_index(m_col.group(1)))
+                            else:
+                                max_col = max(max_col, len(cells))
+                    if row_has_val:
+                        non_empty_rows += 1
+                data_rows = max(0, non_empty_rows - 1) if non_empty_rows > 1 else 0
+                if data_rows > best_rows:
+                    best_rows, best_cols = data_rows, max_col
+    except (zipfile.BadZipFile, OSError):
+        return 0, 0
+    return best_rows, best_cols
 
 
 def _analyze_sql_content(content: str) -> tuple[int, int, int]:
@@ -323,8 +554,8 @@ def _analyze_py_content(content: str, metrics: GitHubRepoMetrics) -> tuple[int, 
 
 
 def _select_repo_files(tree_items: list[dict[str, Any]]) -> list[str]:
-    """Select largest CSVs (for primary fact-table detection) plus top .sql, .ipynb, and .py files."""
-    csv_candidates: list[tuple[int, str]] = []
+    """Select largest CSV/XLSX data files plus top .sql, .ipynb, and .py files."""
+    data_candidates: list[tuple[int, str]] = []
     other_candidates: list[tuple[int, str]] = []
     ext_priority = {".sql": 1, ".ipynb": 2, ".py": 3}
 
@@ -340,9 +571,8 @@ def _select_repo_files(tree_items: list[dict[str, Any]]) -> list[str]:
         lower = path.lower()
         size = int(item.get("size") or 0)
 
-        if lower.endswith(".csv"):
-            # Negative size so largest primary fact tables sort first (e.g., orders.csv before people.csv)
-            csv_candidates.append((-size, path))
+        if lower.endswith((".csv", ".xlsx")):
+            data_candidates.append((-size, path))
             continue
 
         for ext, prio in ext_priority.items():
@@ -353,41 +583,145 @@ def _select_repo_files(tree_items: list[dict[str, Any]]) -> list[str]:
                 other_candidates.append((sub_prio, path))
                 break
 
-    csv_candidates.sort(key=lambda x: (x[0], x[1]))
+    data_candidates.sort(key=lambda x: (x[0], x[1]))
     other_candidates.sort(key=lambda x: (x[0], len(x[1]), x[1]))
-    selected_csvs = [p for _, p in csv_candidates[:MAX_CSV_FILES]]
-    selected_others = [p for _, p in other_candidates[:MAX_OTHER_FILES]]
-    return selected_csvs + selected_others
+    return [p for _, p in data_candidates[:MAX_DATA_FILES]] + [p for _, p in other_candidates[:MAX_OTHER_FILES]]
 
 
-def _fetch_raw_text(
+def _scrape_repo_tree_html(
+    owner: str,
+    repo: str,
+    branch: str,
+    http: requests.Session,
+    timeout: int,
+) -> list[dict[str, Any]]:
+    """Fallback HTML scraper discovering .csv/.xlsx/.sql/.ipynb/.py files without hitting GitHub API limits."""
+    discovered_blobs: list[str] = []
+    seen_blobs: set[str] = set()
+    dirs_to_visit = [""]
+    visited_dirs: set[str] = set()
+
+    blob_re = re.compile(rf'href="/{re.escape(owner)}/{re.escape(repo)}/blob/{re.escape(branch)}/([^"?#]+)"')
+    tree_re = re.compile(rf'href="/{re.escape(owner)}/{re.escape(repo)}/tree/{re.escape(branch)}/([^"?#]+)"')
+
+    while dirs_to_visit and len(visited_dirs) < 5:
+        sub_dir = dirs_to_visit.pop(0)
+        if sub_dir in visited_dirs:
+            continue
+        visited_dirs.add(sub_dir)
+        url = (
+            f"{GITHUB_WEB_BASE}/{owner}/{repo}/tree/{branch}/{sub_dir}"
+            if sub_dir
+            else f"{GITHUB_WEB_BASE}/{owner}/{repo}"
+        )
+        try:
+            resp = http.get(url, headers=_web_headers(), timeout=timeout)
+            if resp.status_code != 200:
+                continue
+        except requests.RequestException:
+            continue
+
+        page_html = resp.text or ""
+        for raw_path in blob_re.findall(page_html):
+            path = unquote(raw_path).strip("/")
+            if path and path not in seen_blobs:
+                seen_blobs.add(path)
+                discovered_blobs.append(path)
+
+        for raw_dir in tree_re.findall(page_html):
+            d_path = unquote(raw_dir).strip("/")
+            if d_path and d_path not in visited_dirs and d_path not in dirs_to_visit:
+                if any(k in d_path.lower() for k in ("data", "sql", "script", "notebook", "src", "analysis")):
+                    dirs_to_visit.append(d_path)
+
+    return [{"type": "blob", "path": p, "size": 0} for p in discovered_blobs]
+
+
+def _stream_csv_counts(
     owner: str,
     repo: str,
     branch: str,
     path: str,
     session: requests.Session,
     timeout: int,
-) -> tuple[str, bool]:
-    """Download raw file text up to MAX_RAW_BYTES; return (text, was_truncated)."""
+) -> tuple[int, int]:
+    """Stream-count exact CSV data rows and header columns in O(1) memory up to MAX_CSV_STREAM_BYTES."""
     url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{branch}/{path}"
-    resp = session.get(url, headers=_HEADERS, timeout=timeout, stream=True)
+    resp = session.get(url, headers=_web_headers(), timeout=timeout, stream=True)
     if resp.status_code != 200:
-        return "", False
+        return 0, 0
+
+    total = 0
+    truncated = False
+    first_chunk = b""
+    row_lines = 0
+    partial = b""
+
+    # Stream raw chunks cleanly; also support mock responses whose iter_content yields full text once
+    for chunk in resp.iter_content(chunk_size=65536):
+        if not chunk:
+            continue
+        if total + len(chunk) > MAX_CSV_STREAM_BYTES:
+            truncated = True
+            break
+        total += len(chunk)
+        if not first_chunk:
+            first_chunk = chunk[:8192]
+        buf = partial + chunk
+        lines = buf.split(b"\n")
+        partial = lines[-1]
+        for ln in lines[:-1]:
+            if ln.strip():
+                row_lines += 1
+
+    if not truncated and partial.strip():
+        row_lines += 1
+
+    col_count = 0
+    if first_chunk:
+        header_line = first_chunk.split(b"\n", 1)[0].decode("utf-8", errors="replace")
+        try:
+            header = next(csv.reader([header_line]), None)
+            if header:
+                col_count = len([h for h in header if h is not None])
+        except csv.Error:
+            col_count = 0
+
+    if truncated:
+        return 0, col_count
+    data_rows = max(0, row_lines - 1) if row_lines > 1 else 0
+    return data_rows, col_count
+
+
+def _fetch_raw_bytes(
+    owner: str,
+    repo: str,
+    branch: str,
+    path: str,
+    session: requests.Session,
+    timeout: int,
+    max_bytes: int = MAX_RAW_BYTES,
+) -> tuple[bytes, bool]:
+    """Download raw file bytes up to max_bytes via raw.githubusercontent.com (no API quota)."""
+    url = f"{GITHUB_RAW_BASE}/{owner}/{repo}/{branch}/{path}"
+    resp = session.get(url, headers=_web_headers(), timeout=timeout, stream=True)
+    if resp.status_code != 200:
+        return b"", False
     chunks: list[bytes] = []
     total = 0
     truncated = False
     for chunk in resp.iter_content(chunk_size=65536):
         if not chunk:
             continue
-        if total + len(chunk) > MAX_RAW_BYTES:
-            remaining = MAX_RAW_BYTES - total
+        if total + len(chunk) > max_bytes:
+            remaining = max_bytes - total
             if remaining > 0:
                 chunks.append(chunk[:remaining])
             truncated = True
             break
         chunks.append(chunk)
         total += len(chunk)
-    return b"".join(chunks).decode("utf-8", errors="replace"), truncated
+    return b"".join(chunks), truncated
 
 
 def _detect_tools_from_repo(readme_text: str, file_paths: list[str], primary_lang: str) -> list[str]:
@@ -436,7 +770,6 @@ def _prioritize_scale_metrics(row_counts: list[str]) -> list[str]:
     )
     max_mag = scored[0][0]
     if max_mag >= 500:
-        # Filter out tiny dimension-table counts (e.g., 13 rows) when a primary fact table exists
         filtered = [item for mag, item in scored if mag >= 100 or "customer" in item.lower() or "order" in item.lower()]
         return filtered or [scored[0][1]]
     return [item for _, item in scored]
@@ -447,7 +780,7 @@ def fetch_github_repo_metrics(
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     session: requests.Session | None = None,
 ) -> GitHubRepoMetrics:
-    """Fetch public GitHub repository metadata, README, and code/data files to extract verified facts."""
+    """Fetch public GitHub metadata, README, and data/SQL/code files via API with raw/HTML fallback."""
     normalized_url = normalize_github_repo_url(repo_url)
     parsed = parse_github_repo_url(normalized_url)
     if not parsed:
@@ -459,126 +792,183 @@ def fetch_github_repo_metrics(
     owner, repo = parsed
     metrics = GitHubRepoMetrics(repo_url=normalized_url, owner=owner, repo=repo)
     http = session or requests.Session()
+    headers = _api_headers()
 
+    default_branch = "main"
+    api_rate_limited = False
+
+    # 1. Repo metadata (fall back cleanly to raw/HTML mode on 403/429 rate-limit)
     try:
         meta_resp = http.get(
             f"{GITHUB_API_BASE}/repos/{owner}/{repo}",
-            headers=_HEADERS,
+            headers=headers,
             timeout=timeout,
         )
         if meta_resp.status_code == 404:
             metrics.error = f"GitHub repository '{owner}/{repo}' was not found (or is private)."
             return metrics
         if meta_resp.status_code in {403, 429}:
-            metrics.error = "GitHub public API rate limit reached. Please try again shortly or enter metrics manually."
-            return metrics
-        meta_resp.raise_for_status()
-        meta = meta_resp.json()
-    except requests.exceptions.Timeout:
-        metrics.error = "Timed out connecting to GitHub API."
-        return metrics
-    except (requests.RequestException, ValueError) as exc:
-        metrics.error = f"Could not reach GitHub API: {exc}"
-        return metrics
-
-    metrics.description = str(meta.get("description") or "").strip()
-    metrics.language = str(meta.get("language") or "").strip()
-    metrics.stars = int(meta.get("stargazers_count") or 0)
-    metrics.forks = int(meta.get("forks_count") or 0)
-    default_branch = str(meta.get("default_branch") or "main").strip()
-
-    # 1. Fetch README.md
-    readme_text = ""
-    try:
-        rm_resp = http.get(
-            f"{GITHUB_API_BASE}/repos/{owner}/{repo}/readme",
-            headers=_HEADERS,
-            timeout=timeout,
-        )
-        if rm_resp.status_code == 200:
-            rm_data = rm_resp.json()
-            encoded = rm_data.get("content", "")
-            if encoded and rm_data.get("encoding") == "base64":
-                readme_text = base64.b64decode(encoded).decode("utf-8", errors="replace")
-            elif rm_data.get("download_url"):
-                raw_rm = http.get(str(rm_data["download_url"]), headers=_HEADERS, timeout=timeout)
-                if raw_rm.status_code == 200:
-                    readme_text = raw_rm.text
-            if readme_text:
-                metrics.files_scanned.append("README.md")
-                _extract_metrics_from_text(readme_text, metrics)
+            api_rate_limited = True
+        else:
+            meta_resp.raise_for_status()
+            meta = meta_resp.json()
+            metrics.description = str(meta.get("description") or "").strip()
+            metrics.language = str(meta.get("language") or "").strip()
+            metrics.stars = int(meta.get("stargazers_count") or 0)
+            metrics.forks = int(meta.get("forks_count") or 0)
+            default_branch = str(meta.get("default_branch") or "main").strip()
     except (requests.RequestException, ValueError):
-        pass
+        api_rate_limited = True
 
-    # 2. Fetch repository file tree in 1 API call and inspect largest CSVs + SQL/ipynb/py files
+    # 2. Fetch README.md (API first, raw.githubusercontent.com fallback across main/master)
+    readme_text = ""
+    if not api_rate_limited:
+        try:
+            rm_resp = http.get(
+                f"{GITHUB_API_BASE}/repos/{owner}/{repo}/readme",
+                headers=headers,
+                timeout=timeout,
+            )
+            if rm_resp.status_code == 200:
+                rm_data = rm_resp.json()
+                encoded = rm_data.get("content", "")
+                if encoded and rm_data.get("encoding") == "base64":
+                    readme_text = base64.b64decode(encoded).decode("utf-8", errors="replace")
+                elif rm_data.get("download_url"):
+                    raw_rm = http.get(str(rm_data["download_url"]), headers=_web_headers(), timeout=timeout)
+                    if raw_rm.status_code == 200:
+                        readme_text = raw_rm.text
+        except (requests.RequestException, ValueError):
+            pass
+
+    if not readme_text:
+        candidate_branches = [default_branch] if not api_rate_limited else ["main", "master"]
+        for br in candidate_branches:
+            for rm_name in ("README.md", "readme.md", "Readme.md"):
+                raw_b, _ = _fetch_raw_bytes(owner, repo, br, rm_name, http, timeout)
+                if raw_b:
+                    default_branch = br
+                    readme_text = raw_b.decode("utf-8", errors="replace")
+                    break
+            if readme_text:
+                break
+
+    if readme_text:
+        metrics.files_scanned.append("README.md")
+        _extract_metrics_from_text(readme_text, metrics)
+
+    # 3. Fetch repository file tree (API tree first, HTML scraper fallback when rate-limited)
     all_paths: list[str] = []
-    csv_results: list[tuple[int, int]] = []
+    tree_items: list[dict[str, Any]] = []
+    if not api_rate_limited:
+        try:
+            tree_resp = http.get(
+                f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{default_branch}?recursive=1",
+                headers=headers,
+                timeout=timeout,
+            )
+            if tree_resp.status_code == 200:
+                tree_items = tree_resp.json().get("tree", []) or []
+            elif tree_resp.status_code in {403, 429}:
+                api_rate_limited = True
+        except (requests.RequestException, ValueError):
+            api_rate_limited = True
+
+    if not tree_items:
+        tree_items = _scrape_repo_tree_html(owner, repo, default_branch, http, timeout)
+        if not tree_items and default_branch == "main":
+            master_items = _scrape_repo_tree_html(owner, repo, "master", http, timeout)
+            if master_items:
+                default_branch = "master"
+                tree_items = master_items
+
+    all_paths = [str(i.get("path", "")) for i in tree_items if i.get("type") == "blob"]
+
+    dataset_results: list[tuple[int, int]] = []
     notebook_shapes: list[tuple[int, int]] = []
     total_sql_tables = 0
     total_sql_views = 0
     total_sql_queries = 0
     total_api_routes = 0
 
-    try:
-        tree_resp = http.get(
-            f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{default_branch}?recursive=1",
-            headers=_HEADERS,
-            timeout=timeout,
-        )
-        if tree_resp.status_code == 200:
-            tree_items = tree_resp.json().get("tree", []) or []
-            all_paths = [str(i.get("path", "")) for i in tree_items if i.get("type") == "blob"]
-            for path in _select_repo_files(tree_items):
-                try:
-                    raw_content, was_truncated = _fetch_raw_text(
-                        owner, repo, default_branch, path, http, timeout
-                    )
-                except requests.RequestException:
-                    continue
-                if not raw_content:
-                    continue
+    for path in _select_repo_files(tree_items):
+        lower = path.lower()
+        if lower.endswith(".csv"):
+            try:
+                rows_c, cols_c = _stream_csv_counts(owner, repo, default_branch, path, http, timeout)
+            except requests.RequestException:
+                continue
+            if rows_c > 0 or cols_c > 0:
                 metrics.files_scanned.append(path)
-                lower = path.lower()
-                if lower.endswith(".csv"):
-                    rows_c, cols_c = _analyze_csv_content(raw_content, was_truncated)
-                    if rows_c > 0:
-                        csv_results.append((rows_c, cols_c))
-                    elif cols_c > 0:
-                        metrics.scale_metrics.append(f"{cols_c} columns")
-                elif lower.endswith(".sql"):
-                    t_c, v_c, q_c = _analyze_sql_content(raw_content)
-                    total_sql_tables += t_c
-                    total_sql_views += v_c
-                    total_sql_queries += q_c
-                elif lower.endswith(".ipynb"):
-                    notebook_shapes.extend(_analyze_ipynb_content(raw_content, metrics))
-                elif lower.endswith(".py"):
-                    r_c, py_t_c = _analyze_py_content(raw_content, metrics)
-                    total_api_routes += r_c
-                    total_sql_tables += py_t_c
-    except (requests.RequestException, ValueError):
-        pass
+            if rows_c > 0:
+                dataset_results.append((rows_c, cols_c))
+            elif cols_c > 0:
+                metrics.scale_metrics.append(f"{cols_c} columns")
+            continue
 
-    # Keep ONLY the largest primary fact table from CSVs (never tiny dimension tables like 13-row lookup files)
-    if csv_results:
-        best_rows, best_cols = max(csv_results, key=lambda x: (x[0], x[1]))
+        byte_cap = MAX_XLSX_BYTES if lower.endswith(".xlsx") else MAX_RAW_BYTES
+        try:
+            raw_bytes, _ = _fetch_raw_bytes(
+                owner, repo, default_branch, path, http, timeout, max_bytes=byte_cap
+            )
+        except requests.RequestException:
+            continue
+        if not raw_bytes:
+            continue
+        metrics.files_scanned.append(path)
+        if lower.endswith(".xlsx"):
+            rows_x, cols_x = _analyze_xlsx_bytes(raw_bytes)
+            if rows_x > 0:
+                dataset_results.append((rows_x, cols_x))
+            elif cols_x > 0:
+                metrics.scale_metrics.append(f"{cols_x} columns")
+        elif lower.endswith(".sql"):
+            t_c, v_c, q_c = _analyze_sql_content(raw_bytes.decode("utf-8", errors="replace"))
+            total_sql_tables += t_c
+            total_sql_views += v_c
+            total_sql_queries += q_c
+        elif lower.endswith(".ipynb"):
+            notebook_shapes.extend(_analyze_ipynb_content(raw_bytes.decode("utf-8", errors="replace"), metrics))
+        elif lower.endswith(".py"):
+            r_c, py_t_c = _analyze_py_content(raw_bytes.decode("utf-8", errors="replace"), metrics)
+            total_api_routes += r_c
+            total_sql_tables += py_t_c
+
+    # Keep ONLY the largest primary dataset (CSV or XLSX)
+    repo_metric_items: list[str] = []
+    if dataset_results:
+        best_rows, best_cols = max(dataset_results, key=lambda x: (x[0], x[1]))
         metrics.row_counts.append(f"{best_rows:,} records across {best_cols} columns")
+        repo_metric_items.append(f"{best_rows:,} records")
+        if best_cols > 0:
+            repo_metric_items.append(f"{best_cols} columns")
     elif notebook_shapes:
         best_rows, best_cols = max(notebook_shapes, key=lambda x: (x[0], x[1]))
         metrics.row_counts.append(f"{best_rows:,} records across {best_cols} columns")
+        repo_metric_items.append(f"{best_rows:,} records")
+        if best_cols > 0:
+            repo_metric_items.append(f"{best_cols} columns")
 
     if total_sql_tables > 0:
         noun = "table" if total_sql_tables == 1 else "tables"
-        metrics.sql_counts.append(f"{total_sql_tables} relational SQL {noun}")
+        phrase = f"{total_sql_tables} relational SQL {noun}"
+        metrics.sql_counts.append(phrase)
+        repo_metric_items.append(phrase)
     if total_sql_views > 0:
         noun = "view" if total_sql_views == 1 else "views"
-        metrics.sql_counts.append(f"{total_sql_views} SQL {noun}")
+        phrase = f"{total_sql_views} SQL {noun}"
+        metrics.sql_counts.append(phrase)
+        repo_metric_items.append(phrase)
     if total_sql_queries > 0:
         noun = "query" if total_sql_queries == 1 else "queries"
-        metrics.sql_counts.append(f"{total_sql_queries} analytical SQL {noun}")
+        phrase = f"{total_sql_queries} analytical SQL {noun}"
+        metrics.sql_counts.append(phrase)
+        repo_metric_items.append(phrase)
     if total_api_routes > 0:
         noun = "endpoint" if total_api_routes == 1 else "endpoints"
-        metrics.scale_metrics.append(f"{total_api_routes} REST API {noun}")
+        phrase = f"{total_api_routes} REST API {noun}"
+        metrics.scale_metrics.append(phrase)
+        repo_metric_items.append(phrase)
 
     metrics.row_counts = _prioritize_scale_metrics(metrics.row_counts)
     metrics.sql_counts = _dedupe(metrics.sql_counts)
@@ -588,7 +978,13 @@ def fetch_github_repo_metrics(
     metrics.scale_metrics = _dedupe(metrics.scale_metrics)
     metrics.tools_detected = _detect_tools_from_repo(readme_text, all_paths, metrics.language)
 
-    # Assemble clean, non-redundant verified facts (no raw filenames, no nested parentheses)
+    # repo_metrics holds crisp individual verified tokens (e.g. ["1,173 records", "9 columns", ...])
+    if not repo_metric_items:
+        repo_metric_items = list(metrics.row_counts[:2])
+    repo_metric_items.extend(metrics.dax_counts[:2] + metrics.kpi_counts[:2] + metrics.ml_scores[:2])
+    metrics.repo_metrics = _dedupe(repo_metric_items)
+
+    # verified_facts keeps clean combined phrases for bullet insertion
     ordered_facts = _dedupe(
         metrics.row_counts[:2]
         + metrics.sql_counts[:2]

@@ -33,6 +33,7 @@ def get_secret(key: str, default: str = "") -> str:
 
 GROQ_API_KEY: str = get_secret("GROQ_API_KEY", "")
 GEMINI_API_KEY: str = get_secret("GEMINI_API_KEY", "")
+GITHUB_TOKEN: str = get_secret("GITHUB_TOKEN", "")
 GROQ_BASE_URL: str = get_secret(
     "GROQ_BASE_URL",
     "https://api.groq.com/openai/v1/chat/completions",
