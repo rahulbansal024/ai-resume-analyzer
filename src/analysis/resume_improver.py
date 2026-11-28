@@ -27,9 +27,11 @@ from src.github_metrics import strip_raw_filenames
 from src.utils.text_utils import (
     contains_unverified_numbers,
     deduplicate_preserve_order,
+    extract_metric_number_tokens,
     extract_numbers_and_metrics,
     has_measurable_metric,
     is_role_or_project_header,
+    normalize_metric_number_words,
     normalize_skill,
     skill_in_text,
     strip_bullet_prefix,
@@ -383,10 +385,10 @@ def _enforce_project_repo_metrics(
         proj_rws = [rw_by_id[bid] for bid in b_ids]
         missing_for_proj: list[str] = []
         for metric in combined_metrics:
-            m_nums = extract_numbers_and_metrics(metric)
+            m_nums = extract_metric_number_tokens(metric)
             already_present = any(
-                metric.lower() in rw.improved.lower()
-                or (m_nums and m_nums.issubset(extract_numbers_and_metrics(rw.improved)))
+                normalize_metric_number_words(metric).lower() in normalize_metric_number_words(rw.improved).lower()
+                or (m_nums and m_nums.issubset(extract_metric_number_tokens(rw.improved)))
                 for rw in proj_rws
             )
             if not already_present:
@@ -397,7 +399,10 @@ def _enforce_project_repo_metrics(
 
         # Distribute missing metrics one-per-bullet first; if more metrics remain than unquantified bullets,
         # combine cleanly with commas on the target bullet rather than chaining repeated prepositions.
-        unquantified_rws = [rw for rw in proj_rws if not has_measurable_metric(rw.improved)]
+        unquantified_rws = [
+            rw for rw in proj_rws
+            if not has_measurable_metric(rw.improved) and not extract_metric_number_tokens(rw.improved)
+        ]
         for idx_m, metric in enumerate(missing_for_proj):
             if idx_m < len(unquantified_rws):
                 target_rw = unquantified_rws[idx_m]
@@ -695,25 +700,26 @@ def _dedupe_bullet_metrics(bullet_text: str) -> str:
     if not text:
         return text
 
-    # 1. If a trailing appended metric clause repeats a number+unit already present earlier, drop the trailing clause.
+    # 1. If a trailing appended metric clause repeats a number+unit already present earlier (digits or words), drop it.
     m_trail = _TRAIL_METRIC_CLAUSE_RE.search(text)
     if m_trail:
         prefix = text[: m_trail.start()].strip()
         trail_phrase = m_trail.group(1).strip()
-        prefix_nums = extract_numbers_and_metrics(prefix)
-        trail_nums = extract_numbers_and_metrics(trail_phrase)
+        prefix_nums = extract_metric_number_tokens(prefix)
+        trail_nums = extract_metric_number_tokens(trail_phrase)
         if trail_nums and trail_nums.issubset(prefix_nums):
             text = prefix.rstrip(".,;") + "."
 
     # 2. Remove exact repeated metric phrases like "11 analytical SQL queries ... 11 analytical SQL queries"
+    norm_for_match = normalize_metric_number_words(text)
     seen_pairs: set[tuple[str, str]] = set()
-    for m in list(_METRIC_NUM_UNIT_RE.finditer(text)):
+    for m in list(_METRIC_NUM_UNIT_RE.finditer(norm_for_match)):
         pair = (m.group(1).replace(",", "").strip().lower(), m.group(2).strip().lower())
         if pair in seen_pairs:
             # Remove redundant duplicate clause containing this second occurrence if comma/conjunction-delimited
             dup_phrase = m.group(0)
             cleaned = re.sub(
-                rf"(?:,\s*(?:with|using|via|across|covering|featuring|delivering)?\s*|\s+(?:and|with|using|via)\s+){re.escape(dup_phrase)}",
+                rf"(?:,\s*(?:with|using|via|across|covering|featuring|delivering)?\s*|\s+(?:and|with|using|via|across)\s+){re.escape(dup_phrase)}",
                 "",
                 text,
                 count=1,
@@ -739,12 +745,14 @@ def apply_verified_metric_to_bullet(bullet_text: str, metric_text: str) -> str:
     metric = metric.rstrip(".")
     if not base or not metric:
         return base
-    if metric.lower() in base.lower():
+    norm_base = normalize_metric_number_words(base).lower()
+    norm_metric = normalize_metric_number_words(metric).lower()
+    if norm_metric in norm_base:
         return _dedupe_bullet_metrics(base)
 
-    # Prevent duplicate insertion if the exact verified numbers are already present in the bullet.
-    metric_nums = extract_numbers_and_metrics(metric)
-    base_nums = extract_numbers_and_metrics(base)
+    # Prevent duplicate insertion if the exact verified numbers (digits or words) are already present in the bullet.
+    metric_nums = extract_metric_number_tokens(metric)
+    base_nums = extract_metric_number_tokens(base)
     if metric_nums and metric_nums.issubset(base_nums):
         return _dedupe_bullet_metrics(base)
 

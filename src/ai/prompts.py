@@ -10,7 +10,9 @@ HONESTY_SYSTEM_RULES = (
     "1. NEVER invent companies, job titles, dates, projects, degrees, certifications, skills, or numbers.\n"
     "2. Only rephrase or organize facts explicitly present in the user's input.\n"
     "3. If a resume bullet lacks a measurable metric, do NOT fabricate percentages, dollar amounts, or user counts.\n"
-    "4. Return ONLY valid JSON matching the exact schema requested."
+    "4. NEVER guess or recall dataset sizes, row counts, or column counts from general memory "
+    "(e.g., do NOT guess '51,290 records' for Global Superstore unless explicitly supplied in verified_metric or original).\n"
+    "5. Return ONLY valid JSON matching the exact schema requested."
 )
 
 
@@ -84,6 +86,7 @@ def build_bullet_rewrite_prompt(
         "- Remove filler phrases like 'worked on', 'responsible for', 'helped with', 'in order to', or 'various'.\n"
         "- NEVER include raw filenames (.csv, .sql, .py, .ipynb) or nested parentheses in any bullet.\n"
         "- Strict One-Metric-Per-Bullet rule: use the single verified_metric provided for that bullet ID only once; NEVER repeat the same metric across two bullets or twice inside the same sentence.\n"
+        "- Always write metrics using exact digits from verified_metric (e.g., '11 analytical SQL queries', NEVER 'eleven') and NEVER guess dataset sizes from memory.\n"
         "- If verified_metric contains dataset row/column counts (e.g., '1,173 records across 9 columns') or SQL counts, weave EVERY provided verified number naturally into the rewritten bullet(s) without changing the numbers.\n"
         "- If verified_metric is empty and the original bullet lacks numbers, improve it using truthful descriptive impact instead of inventing numbers, "
         "and set needs_metric_confirmation=true with a short metric_prompt.\n"

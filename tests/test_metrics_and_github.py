@@ -733,3 +733,139 @@ def test_step7_deduplicates_repeated_metric_phrases_in_bullet() -> None:
         "11 analytical SQL queries",
     )
     assert direct.lower().count("11 analytical sql queries") == 1
+
+
+def test_readme_and_cleaned_csv_priority_over_raw_dumps() -> None:
+    readme_md = (
+        "# Global Sales Performance Dashboard\n"
+        "Analyzed the cleaned dataset containing 1,173 records across 9 columns using MySQL and Power BI.\n"
+    )
+    readme_b64 = base64.b64encode(readme_md.encode("utf-8")).decode("ascii")
+    cleaned_csv = "id,c1,c2,c3,c4,c5,c6,c7,c8\n" + "\n".join(f"{i},a,b,c,d,e,f,g,h" for i in range(1, 1174)) + "\n"
+    raw_dump_csv = "id," + ",".join(f"c{i}" for i in range(1, 24)) + "\n" + "\n".join(
+        f"{i}," + ",".join("x" for _ in range(23)) for i in range(1, 5001)
+    ) + "\n"
+
+    class _FakeResp:
+        def __init__(self, status_code: int, json_data=None, text_data: str = ""):
+            self.status_code = status_code
+            self._json = json_data
+            self.text = text_data
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._json
+
+        def iter_content(self, chunk_size: int = 65536):
+            yield self.text.encode("utf-8")
+
+    class _Session:
+        def get(self, url: str, headers=None, timeout=10, stream=False):
+            if url == "https://api.github.com/repos/alex/sales-dash":
+                return _FakeResp(200, {"description": "Sales", "language": "SQL", "default_branch": "main"})
+            if url == "https://api.github.com/repos/alex/sales-dash/readme":
+                return _FakeResp(200, {"encoding": "base64", "content": readme_b64})
+            if url == "https://api.github.com/repos/alex/sales-dash/git/trees/main?recursive=1":
+                return _FakeResp(
+                    200,
+                    {
+                        "tree": [
+                            {"type": "blob", "path": "Dataset/raw_reference_dump.csv", "size": len(raw_dump_csv)},
+                            {"type": "blob", "path": "Dataset/cleaned_sales.csv", "size": len(cleaned_csv)},
+                        ]
+                    },
+                )
+            if url.endswith("/Dataset/cleaned_sales.csv"):
+                return _FakeResp(200, text_data=cleaned_csv)
+            if url.endswith("/Dataset/raw_reference_dump.csv"):
+                return _FakeResp(200, text_data=raw_dump_csv)
+            return _FakeResp(404)
+
+    metrics = fetch_github_repo_metrics("https://github.com/alex/sales-dash", session=_Session())  # type: ignore[arg-type]
+    assert "1,173 records" in metrics.repo_metrics
+    assert "9 columns" in metrics.repo_metrics
+    assert all("5,000" not in item and "24 columns" not in item for item in metrics.repo_metrics)
+
+
+def test_word_number_metrics_prevent_duplicate_across_suffix_and_prompt_blocks_memory() -> None:
+    from src.ai.prompts import build_bullet_rewrite_prompt
+
+    sys_p, _ = build_bullet_rewrite_prompt(
+        bullets=[{"id": "b1", "section": "Projects", "original": "Built BI dashboard."}],
+        job_title="Data Analyst",
+        target_keywords=["Power BI"],
+        verified_metrics_by_id={"b1": "1,173 records across 9 columns"},
+    )
+    assert "51,290" in sys_p
+    assert "general memory" in sys_p.lower()
+
+    resume = ParsedResume(
+        filename="resume.pdf",
+        file_type="pdf",
+        raw_text="",
+        cleaned_text="",
+        contact=ContactInfo(name="Rahul Bansal"),
+        sections={
+            "projects": [
+                "Sales Data Analysis (MySQL) | https://github.com/rahulbansal024/Sales-Data-Analysis-MySQL",
+                "• Designed a normalized relational database schema in SQL for e-commerce transaction data.",
+                "• Engineered complex multi-table queries to identify customer segments and revenue trends.",
+            ]
+        },
+        detected_headings=["projects"],
+        layout=ResumeLayoutStats(),
+    )
+    confirmations = UserConfirmations(
+        github_extracted_facts={
+            "Sales Data Analysis (MySQL)": {
+                "repo_url": "https://github.com/rahulbansal024/Sales-Data-Analysis-MySQL",
+                "bullet_ids": ["b1", "b2"],
+                "verified_facts": ["3 relational SQL tables", "11 analytical SQL queries"],
+                "repo_metrics": ["3 relational SQL tables", "11 analytical SQL queries"],
+            }
+        }
+    )
+
+    class _WordNumLLM:
+        def chat_json(self, model, system_prompt, user_prompt, temperature=0.1):
+            return {
+                "rewrites": [
+                    {
+                        "id": "b1",
+                        "improved": "Designed three relational SQL tables to model e-commerce transaction data.",
+                        "rationale": "Used SQL table count.",
+                        "needs_metric_confirmation": False,
+                        "metric_prompt": "",
+                    },
+                    {
+                        "id": "b2",
+                        "improved": "Engineered eleven analytical SQL queries to identify high-value customer segments.",
+                        "rationale": "Used SQL query count.",
+                        "needs_metric_confirmation": False,
+                        "metric_prompt": "",
+                    },
+                ]
+            }
+
+    rewrites = generate_bullet_rewrites(
+        resume,
+        ollama_client=_WordNumLLM(),  # type: ignore[arg-type]
+        model="openai/gpt-oss-120b",
+        confirmations=confirmations,
+    )
+    assert len(rewrites) == 2
+    assert "across 3 relational SQL tables" not in rewrites[0].improved
+    assert "across 11 analytical SQL queries" not in rewrites[1].improved
+    assert "three relational SQL tables" in rewrites[0].improved
+    assert "eleven analytical SQL queries" in rewrites[1].improved
+
+    assert (
+        apply_verified_metric_to_bullet(
+            "Engineered eleven analytical SQL queries for customer segmentation.",
+            "11 analytical SQL queries",
+        )
+        == "Engineered eleven analytical SQL queries for customer segmentation."
+    )

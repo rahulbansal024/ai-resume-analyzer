@@ -7,6 +7,7 @@ import csv
 import difflib
 import io
 import json
+import logging
 import re
 import zipfile
 from dataclasses import dataclass, field
@@ -18,6 +19,8 @@ import requests
 
 from src.config import get_secret
 from src.utils.text_utils import ensure_https_url, is_github_profile_url
+
+logger = logging.getLogger(__name__)
 
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_RAW_BASE = "https://raw.githubusercontent.com"
@@ -553,9 +556,19 @@ def _analyze_py_content(content: str, metrics: GitHubRepoMetrics) -> tuple[int, 
     return routes, sql_tables
 
 
+def _data_file_priority(path: str) -> int:
+    """Prefer cleaned/processed/final data files (0) over generic files (1) and raw/reference dumps (2)."""
+    low = (path or "").lower()
+    if any(tok in low for tok in ("cleaned", "clean", "processed", "curated", "prepared", "transformed", "final")):
+        return 0
+    if any(tok in low for tok in ("raw", "reference", "dump", "backup", "archive", "sample")):
+        return 2
+    return 1
+
+
 def _select_repo_files(tree_items: list[dict[str, Any]]) -> list[str]:
-    """Select largest CSV/XLSX data files plus top .sql, .ipynb, and .py files."""
-    data_candidates: list[tuple[int, str]] = []
+    """Select cleaned/largest CSV/XLSX data files plus top .sql, .ipynb, and .py files."""
+    data_candidates: list[tuple[int, int, str]] = []
     other_candidates: list[tuple[int, str]] = []
     ext_priority = {".sql": 1, ".ipynb": 2, ".py": 3}
 
@@ -572,7 +585,7 @@ def _select_repo_files(tree_items: list[dict[str, Any]]) -> list[str]:
         size = int(item.get("size") or 0)
 
         if lower.endswith((".csv", ".xlsx")):
-            data_candidates.append((-size, path))
+            data_candidates.append((_data_file_priority(path), -size, path))
             continue
 
         for ext, prio in ext_priority.items():
@@ -583,9 +596,9 @@ def _select_repo_files(tree_items: list[dict[str, Any]]) -> list[str]:
                 other_candidates.append((sub_prio, path))
                 break
 
-    data_candidates.sort(key=lambda x: (x[0], x[1]))
+    data_candidates.sort(key=lambda x: (x[0], x[1], x[2]))
     other_candidates.sort(key=lambda x: (x[0], len(x[1]), x[1]))
-    return [p for _, p in data_candidates[:MAX_DATA_FILES]] + [p for _, p in other_candidates[:MAX_OTHER_FILES]]
+    return [p for _, _, p in data_candidates[:MAX_DATA_FILES]] + [p for _, p in other_candidates[:MAX_OTHER_FILES]]
 
 
 def _scrape_repo_tree_html(
@@ -853,9 +866,17 @@ def fetch_github_repo_metrics(
             if readme_text:
                 break
 
+    readme_only = GitHubRepoMetrics(repo_url=normalized_url)
     if readme_text:
         metrics.files_scanned.append("README.md")
         _extract_metrics_from_text(readme_text, metrics)
+        _extract_metrics_from_text(readme_text, readme_only)
+    readme_dataset_rows = [
+        r for r in readme_only.row_counts if re.search(r"\b(?:rows?|records?|entries|samples)\b", r, re.I)
+    ]
+    readme_dataset_cols = [
+        c for c in readme_only.scale_metrics if re.search(r"\b(?:columns?|cols?|features?|fields?)\b", c, re.I)
+    ]
 
     # 3. Fetch repository file tree (API tree first, HTML scraper fallback when rate-limited)
     all_paths: list[str] = []
@@ -884,7 +905,7 @@ def fetch_github_repo_metrics(
 
     all_paths = [str(i.get("path", "")) for i in tree_items if i.get("type") == "blob"]
 
-    dataset_results: list[tuple[int, int]] = []
+    dataset_results: list[tuple[int, int, int]] = []
     notebook_shapes: list[tuple[int, int]] = []
     total_sql_tables = 0
     total_sql_views = 0
@@ -893,6 +914,7 @@ def fetch_github_repo_metrics(
 
     for path in _select_repo_files(tree_items):
         lower = path.lower()
+        tier = _data_file_priority(path)
         if lower.endswith(".csv"):
             try:
                 rows_c, cols_c = _stream_csv_counts(owner, repo, default_branch, path, http, timeout)
@@ -901,7 +923,7 @@ def fetch_github_repo_metrics(
             if rows_c > 0 or cols_c > 0:
                 metrics.files_scanned.append(path)
             if rows_c > 0:
-                dataset_results.append((rows_c, cols_c))
+                dataset_results.append((tier, rows_c, cols_c))
             elif cols_c > 0:
                 metrics.scale_metrics.append(f"{cols_c} columns")
             continue
@@ -919,7 +941,7 @@ def fetch_github_repo_metrics(
         if lower.endswith(".xlsx"):
             rows_x, cols_x = _analyze_xlsx_bytes(raw_bytes)
             if rows_x > 0:
-                dataset_results.append((rows_x, cols_x))
+                dataset_results.append((tier, rows_x, cols_x))
             elif cols_x > 0:
                 metrics.scale_metrics.append(f"{cols_x} columns")
         elif lower.endswith(".sql"):
@@ -934,20 +956,39 @@ def fetch_github_repo_metrics(
             total_api_routes += r_c
             total_sql_tables += py_t_c
 
-    # Keep ONLY the largest primary dataset (CSV or XLSX)
+    # Prioritize README-documented counts first, then cleaned/processed datasets, then largest dataset.
     repo_metric_items: list[str] = []
-    if dataset_results:
-        best_rows, best_cols = max(dataset_results, key=lambda x: (x[0], x[1]))
-        metrics.row_counts.append(f"{best_rows:,} records across {best_cols} columns")
+    if readme_dataset_rows:
+        repo_metric_items.append(readme_dataset_rows[0])
+        if readme_dataset_cols:
+            repo_metric_items.append(readme_dataset_cols[0])
+        elif dataset_results:
+            _, _, best_cols = max(dataset_results, key=lambda x: (-x[0], x[1], x[2]))
+            if best_cols > 0:
+                repo_metric_items.append(f"{best_cols} columns")
+        metrics.row_counts = list(readme_dataset_rows) + [
+            r for r in metrics.row_counts if r not in readme_dataset_rows
+        ]
+    elif dataset_results:
+        _, best_rows, best_cols = max(dataset_results, key=lambda x: (-x[0], x[1], x[2]))
+        col_phrase = readme_dataset_cols[0] if readme_dataset_cols else (f"{best_cols} columns" if best_cols > 0 else "")
+        if col_phrase:
+            metrics.row_counts.append(f"{best_rows:,} records across {col_phrase}")
+        else:
+            metrics.row_counts.append(f"{best_rows:,} records")
         repo_metric_items.append(f"{best_rows:,} records")
-        if best_cols > 0:
-            repo_metric_items.append(f"{best_cols} columns")
+        if col_phrase:
+            repo_metric_items.append(col_phrase)
     elif notebook_shapes:
         best_rows, best_cols = max(notebook_shapes, key=lambda x: (x[0], x[1]))
-        metrics.row_counts.append(f"{best_rows:,} records across {best_cols} columns")
+        col_phrase = readme_dataset_cols[0] if readme_dataset_cols else (f"{best_cols} columns" if best_cols > 0 else "")
+        if col_phrase:
+            metrics.row_counts.append(f"{best_rows:,} records across {col_phrase}")
+        else:
+            metrics.row_counts.append(f"{best_rows:,} records")
         repo_metric_items.append(f"{best_rows:,} records")
-        if best_cols > 0:
-            repo_metric_items.append(f"{best_cols} columns")
+        if col_phrase:
+            repo_metric_items.append(col_phrase)
 
     if total_sql_tables > 0:
         noun = "table" if total_sql_tables == 1 else "tables"
@@ -996,4 +1037,11 @@ def fetch_github_repo_metrics(
     metrics.verified_facts = ordered_facts
     if ordered_facts:
         metrics.summary_metric = ", ".join(ordered_facts[:2])
+    logger.info(
+        "Extracted repo_metrics for %s/%s: %s (files=%s)",
+        owner,
+        repo,
+        metrics.repo_metrics,
+        metrics.files_scanned,
+    )
     return metrics

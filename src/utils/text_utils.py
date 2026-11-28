@@ -435,6 +435,40 @@ def has_measurable_metric(text: str) -> bool:
     return bool(extract_hard_metrics(text))
 
 
+_NUMBER_WORD_UNITS: dict[str, int] = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+
+_NUMBER_WORD_METRIC_RE = re.compile(
+    r"\b("
+    r"(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[-\s]+(?:one|two|three|four|five|six|seven|eight|nine)"
+    r"|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety"
+    r")\b(?=\s+(?:[a-z]+\s+){0,2}(?:rows?|records?|entries|samples?|columns?|cols?|features?|fields?|tables?|views?|quer(?:y|ies)|measures?|kpis?|endpoints?|dashboards?|charts?|visuals?|reports?|orders?|customers?|users?|transactions?|%|percent))",
+    re.I,
+)
+
+
+def _number_word_to_digits(phrase: str) -> str:
+    parts = [p for p in re.split(r"[-\s]+", (phrase or "").strip().lower()) if p]
+    if len(parts) == 2 and parts[0] in _NUMBER_WORD_UNITS and parts[1] in _NUMBER_WORD_UNITS:
+        return str(_NUMBER_WORD_UNITS[parts[0]] + _NUMBER_WORD_UNITS[parts[1]])
+    if len(parts) == 1 and parts[0] in _NUMBER_WORD_UNITS:
+        return str(_NUMBER_WORD_UNITS[parts[0]])
+    return phrase
+
+
+def normalize_metric_number_words(text: str) -> str:
+    """Replace number words preceding metric units (e.g., 'eleven analytical SQL queries' -> '11 analytical SQL queries')."""
+    if not text:
+        return ""
+    return _NUMBER_WORD_METRIC_RE.sub(lambda m: _number_word_to_digits(m.group(1)), text)
+
+
 def extract_numbers_and_metrics(text: str) -> set[str]:
     """Extract numeric tokens (excluding bare years) for fact-preservation checks."""
     found: set[str] = set()
@@ -442,6 +476,15 @@ def extract_numbers_and_metrics(text: str) -> set[str]:
         if not YEAR_ONLY_RE.match(match):
             found.add(match)
     return found
+
+
+def extract_metric_number_tokens(text: str) -> set[str]:
+    """Extract comma-normalized digits and unit-bound number words for duplicate/presence checks."""
+    normalized = normalize_metric_number_words(text or "")
+    tokens: set[str] = set()
+    for tok in extract_numbers_and_metrics(normalized):
+        tokens.add(tok.replace(",", "").lower())
+    return tokens
 
 
 def contains_unverified_numbers(original: str, rewritten: str) -> list[str]:
