@@ -18,6 +18,8 @@ from src.utils.text_utils import (
     ensure_https_url,
     extract_contact_info,
     extract_lines,
+    GITHUB_RE,
+    URL_RE,
     is_bullet_line,
     is_github_profile_url,
     is_project_deployment_url,
@@ -456,3 +458,78 @@ def parse_resume(filename: str, file_bytes: bytes) -> ParsedResume:
         warnings=warnings,
         link_map=link_map,
     )
+
+
+def detect_missing_links(resume: ParsedResume) -> dict[str, object]:
+    """Identify missing LinkedIn profile, GitHub profile, and individual Project links."""
+    c = resume.contact
+    missing_linkedin = not any("linkedin.com" in u.lower() for u in (c.linkedin_urls or []))
+    missing_github_profile = not any(is_github_profile_url(u) for u in (c.github_urls or []))
+
+    projects_lines = resume.sections.get("projects", [])
+    link_map = resume.link_map or {}
+    has_headers = any(is_role_or_project_header(ln) for ln in projects_lines)
+
+    def _line_has_url_or_mapped_link(txt: str) -> bool:
+        if URL_RE.search(txt) or GITHUB_RE.search(txt):
+            return True
+        low = txt.lower()
+        for anchor, target in link_map.items():
+            if not target or target.lower().startswith("mailto:") or "linkedin.com" in target.lower():
+                continue
+            if anchor.lower() == low or (len(anchor) >= 4 and anchor.lower() in low):
+                return True
+        return False
+
+    projects_missing_links: list[str] = []
+    if projects_lines:
+        current_title = ""
+        current_has_link = False
+        current_has_bullets = False
+
+        def _flush_proj() -> None:
+            nonlocal current_title, current_has_link, current_has_bullets
+            if current_title and not current_has_link:
+                clean_title = re.sub(r"\s*\|\s*(?:link|github|repo|demo)\s*$", "", current_title, flags=re.I).strip(" -–—|:")
+                if clean_title and clean_title not in projects_missing_links:
+                    projects_missing_links.append(clean_title)
+            current_title = ""
+            current_has_link = False
+            current_has_bullets = False
+
+        for raw_ln in projects_lines:
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if is_bullet_line(ln):
+                current_has_bullets = True
+                if _line_has_url_or_mapped_link(ln):
+                    current_has_link = True
+                if not has_headers and not current_title:
+                    # Single-bullet project with no header line
+                    snippet = strip_bullet_prefix(ln)
+                    short_title = snippet[:60] + ("..." if len(snippet) > 60 else "")
+                    if not _line_has_url_or_mapped_link(ln) and short_title not in projects_missing_links:
+                        projects_missing_links.append(short_title)
+                continue
+
+            # Standalone URL line immediately following a project title attaches to that project.
+            stripped_urls = URL_RE.sub("", GITHUB_RE.sub("", ln)).strip(" -–—|:")
+            stripped_urls = re.sub(r"\b(?:link|github|repo|demo)\b", "", stripped_urls, flags=re.I).strip(" -–—|:")
+            if not stripped_urls and _line_has_url_or_mapped_link(ln):
+                current_has_link = True
+                continue
+
+            if current_title or current_has_bullets:
+                _flush_proj()
+            current_title = strip_bullet_prefix(ln)
+            current_has_link = _line_has_url_or_mapped_link(ln)
+
+        _flush_proj()
+
+    return {
+        "missing_linkedin": missing_linkedin,
+        "missing_github_profile": missing_github_profile,
+        "projects_missing_links": projects_missing_links,
+        "has_any_missing": bool(missing_linkedin or missing_github_profile or projects_missing_links),
+    }

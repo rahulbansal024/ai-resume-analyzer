@@ -217,6 +217,9 @@ class UserConfirmations:
     smart_question_answers: dict[str, str] = field(default_factory=dict)
     github_repo_urls: dict[str, str] = field(default_factory=dict)
     github_extracted_facts: dict[str, dict] = field(default_factory=dict)
+    profile_linkedin_url: str = ""
+    profile_github_url: str = ""
+    project_link_inputs: dict[str, str] = field(default_factory=dict)
     confirmed_honesty_declaration: bool = False
 
 

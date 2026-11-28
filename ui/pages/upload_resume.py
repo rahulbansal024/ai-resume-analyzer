@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from src.parsers.resume_parser import ResumeParseError, parse_resume
+from src.parsers.resume_parser import ResumeParseError, detect_missing_links, parse_resume
 from ui.state import navigate_to, reset_downstream_analysis
 
 
@@ -46,6 +46,23 @@ def render_upload_resume() -> None:
 
     for warn in resume.warnings:
         st.warning(warn)
+
+    missing_links = detect_missing_links(resume)
+    st.session_state.missing_links = missing_links
+    if missing_links["has_any_missing"]:
+        missing_parts: list[str] = []
+        if missing_links["missing_linkedin"]:
+            missing_parts.append("LinkedIn Profile")
+        if missing_links["missing_github_profile"]:
+            missing_parts.append("GitHub Profile")
+        proj_missing = list(missing_links["projects_missing_links"])  # type: ignore[arg-type]
+        if proj_missing:
+            missing_parts.append(f"Project link(s) for {', '.join(proj_missing[:3])}")
+        st.info(
+            "🔗 **Optional Missing Links Detected:** "
+            + " • ".join(missing_parts)
+            + ". You can optionally add them in **Step 6 (Smart Questions)**."
+        )
 
     col1, col2, col3, col4, col5 = st.columns(5)
     col1.metric("Format", resume.file_type.upper())

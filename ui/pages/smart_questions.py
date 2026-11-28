@@ -6,9 +6,11 @@ import streamlit as st
 
 from src.analysis.ats_analyzer import evaluate_ats
 from src.analysis.job_matcher import analyze_job_match
-from src.analysis.resume_improver import generate_bullet_rewrites, generate_smart_questions
+from src.analysis.resume_improver import _collect_section_bullets, generate_bullet_rewrites, generate_smart_questions
 from src.analysis.role_profiles import build_default_role_jd
 from src.github_metrics import fetch_github_repo_metrics, parse_github_repo_url
+from src.parsers.resume_parser import detect_missing_links
+from src.utils.text_utils import ensure_https_url, is_bullet_line, is_role_or_project_header, strip_bullet_prefix
 from ui.state import get_active_model, get_ollama_client, navigate_to
 
 
@@ -57,11 +59,39 @@ def _extract_github_for_question(q: object, repo_url: str, confirmations: object
     return payload
 
 
+def _resolve_project_bullet_ids(resume: object, project_title: str) -> list[str]:
+    """Find BulletRewrite IDs (e.g., ['b2', 'b3']) belonging to a specific project title."""
+    section_bullets = _collect_section_bullets(resume)  # type: ignore[arg-type]
+    bullet_id_by_text = {b["text"].lower(): b["id"] for b in section_bullets if b["section"] == "Projects"}
+    projects_lines = getattr(resume, "sections", {}).get("projects", [])
+    target_low = project_title.strip().lower()
+    in_target = False
+    matched_ids: list[str] = []
+
+    for raw_ln in projects_lines:
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if is_role_or_project_header(ln) and not is_bullet_line(ln):
+            hdr = strip_bullet_prefix(ln).lower()
+            if target_low in hdr or hdr in target_low:
+                in_target = True
+            elif in_target:
+                break
+            continue
+        if in_target or not any(is_role_or_project_header(x) for x in projects_lines):
+            cleaned = strip_bullet_prefix(ln).lower()
+            if (in_target or target_low[:30] in cleaned) and cleaned in bullet_id_by_text:
+                matched_ids.append(bullet_id_by_text[cleaned])
+    return matched_ids
+
+
 def _auto_extract_missing_github_facts(
     questions: list,
     sq_answers: dict[str, str],
     github_urls: dict[str, str],
     confirmations: object,
+    resume: object | None = None,
 ) -> None:
     """If a user left metric numbers blank and gave a GitHub repo link, extract verified facts."""
     for q in questions:
@@ -74,9 +104,49 @@ def _auto_extract_missing_github_facts(
         if not url or not parse_github_repo_url(url):
             continue
         existing = (confirmations.github_extracted_facts or {}).get(q.id)  # type: ignore[attr-defined]
-        if existing and existing.get("repo_url") == url and not existing.get("error"):
+        if existing and existing.get("repo_url") == ensure_https_url(url) and not existing.get("error"):
             continue
         _extract_github_for_question(q, url, confirmations)
+
+    # Also auto-extract verified GitHub facts for any project URL entered in the Missing Links card.
+    proj_inputs = dict(getattr(confirmations, "project_link_inputs", {}) or {})
+    for proj_title, raw_url in proj_inputs.items():
+        norm_url = ensure_https_url(raw_url)
+        if not norm_url or not parse_github_repo_url(norm_url):
+            continue
+        # Skip if already extracted for this repo or if a matching metric question already has manual numbers.
+        matched_q = next(
+            (
+                q for q in questions
+                if getattr(q, "entry_title", "").strip().lower()
+                and (
+                    proj_title.strip().lower() in q.entry_title.strip().lower()
+                    or q.entry_title.strip().lower() in proj_title.strip().lower()
+                )
+            ),
+            None,
+        )
+        if matched_q and (sq_answers.get(matched_q.id) or "").strip():
+            continue
+        key = matched_q.id if matched_q else f"proj_link_{proj_title}"
+        existing = (confirmations.github_extracted_facts or {}).get(key)  # type: ignore[attr-defined]
+        if existing and existing.get("repo_url") == norm_url and not existing.get("error"):
+            continue
+        bullet_ids = (
+            list(getattr(matched_q, "bullet_ids", []) or ([matched_q.target_id] if matched_q.target_id else []))
+            if matched_q
+            else (_resolve_project_bullet_ids(resume, proj_title) if resume is not None else [])
+        )
+        result = fetch_github_repo_metrics(norm_url)
+        payload = result.to_dict()
+        payload["bullet_ids"] = bullet_ids
+        payload["entry_id"] = getattr(matched_q, "entry_id", "") if matched_q else ""
+        payload["entry_title"] = proj_title
+        extracted = dict(confirmations.github_extracted_facts)  # type: ignore[attr-defined]
+        extracted[key] = payload
+        confirmations.github_extracted_facts = extracted  # type: ignore[attr-defined]
+        st.session_state.github_extracted_facts = extracted
+        st.session_state.confirmations = confirmations
 
 
 def _save_smart_answers(
@@ -158,6 +228,57 @@ def render_smart_questions() -> None:
     confirmations = st.session_state.confirmations
     sq_answers = dict(confirmations.smart_question_answers)
     github_urls = dict(confirmations.github_repo_urls)
+
+    missing_links = detect_missing_links(resume)
+    st.session_state.missing_links = missing_links
+    if missing_links["has_any_missing"]:
+        with st.container(border=True):
+            st.markdown("### 🔗 Missing Profile & Project Links (Optional)")
+            st.caption(
+                "Add any links missing from your uploaded resume. All fields are optional; "
+                "GitHub project URLs automatically feed quantified metrics into Step 7."
+            )
+            if missing_links["missing_linkedin"]:
+                li_val = st.text_input(
+                    "LinkedIn Profile URL",
+                    value=confirmations.profile_linkedin_url,
+                    placeholder="https://linkedin.com/in/your-name",
+                    key="sq_missing_linkedin_input",
+                ).strip()
+                confirmations.profile_linkedin_url = ensure_https_url(li_val) if li_val else ""
+
+            if missing_links["missing_github_profile"]:
+                gh_prof_val = st.text_input(
+                    "GitHub Profile URL",
+                    value=confirmations.profile_github_url,
+                    placeholder="https://github.com/your-username",
+                    key="sq_missing_github_profile_input",
+                ).strip()
+                confirmations.profile_github_url = ensure_https_url(gh_prof_val) if gh_prof_val else ""
+
+            proj_links_in = dict(confirmations.project_link_inputs)
+            for idx, proj_title in enumerate(missing_links["projects_missing_links"]):  # type: ignore[arg-type]
+                proj_val = st.text_input(
+                    f"Project Link for '{proj_title}' (GitHub or Live Demo)",
+                    value=proj_links_in.get(proj_title, ""),
+                    placeholder="https://github.com/username/repo",
+                    key=f"sq_missing_proj_link_{idx}",
+                ).strip()
+                if proj_val:
+                    norm_proj = ensure_https_url(proj_val)
+                    proj_links_in[proj_title] = norm_proj
+                    # Sync to any matching project metric question's GitHub URL slot
+                    for q in questions:
+                        if getattr(q, "allow_github", False) and (
+                            proj_title.lower() in getattr(q, "entry_title", "").lower()
+                            or getattr(q, "entry_title", "").lower() in proj_title.lower()
+                        ):
+                            if not github_urls.get(q.id):
+                                github_urls[q.id] = norm_proj
+                else:
+                    proj_links_in.pop(proj_title, None)
+            confirmations.project_link_inputs = proj_links_in
+            st.session_state.confirmations = confirmations
 
     if questions:
         for q in questions:
@@ -247,7 +368,7 @@ def render_smart_questions() -> None:
             navigate_to("ATS Analysis")
     with col1:
         if st.button("Save Answers", key="sq_save_btn", use_container_width=True):
-            _auto_extract_missing_github_facts(questions, sq_answers, github_urls, confirmations)
+            _auto_extract_missing_github_facts(questions, sq_answers, github_urls, confirmations, resume=resume)
             _save_smart_answers(sq_answers, confirmations, github_urls)
             st.success(f"Saved {len(sq_answers)} factual detail(s).")
     with col2:
@@ -258,7 +379,7 @@ def render_smart_questions() -> None:
             use_container_width=True,
         ):
             try:
-                _auto_extract_missing_github_facts(questions, sq_answers, github_urls, confirmations)
+                _auto_extract_missing_github_facts(questions, sq_answers, github_urls, confirmations, resume=resume)
                 _save_smart_answers(sq_answers, confirmations, github_urls)
                 navigate_to("Resume Optimization")
             except Exception as exc:

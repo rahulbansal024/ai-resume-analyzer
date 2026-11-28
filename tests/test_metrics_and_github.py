@@ -376,3 +376,100 @@ def test_apptest_steps_5_to_7_missing_metrics_and_github_flow(monkeypatch) -> No
     assert "52,097 records across 12 columns" in rewrites[0].improved
     assert rewrites[0].github_metric_source == "https://github.com/alex/retail-bi"
     assert ".csv" not in rewrites[0].improved.lower()
+
+
+def test_missing_links_prompted_in_step6_and_injected_into_step9_and_step10(monkeypatch) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    from src.ai.ollama_client import OllamaStatus
+    from src.github_metrics import GitHubRepoMetrics
+
+    def _fake_fetch(url: str, *args, **kwargs) -> GitHubRepoMetrics:
+        return GitHubRepoMetrics(
+            repo_url="https://github.com/rahulbansal024/sales-bi",
+            owner="rahulbansal024",
+            repo="sales-bi",
+            row_counts=["52,097 records across 12 columns"],
+            dax_counts=["14 DAX measures"],
+            verified_facts=["52,097 records across 12 columns", "14 DAX measures"],
+            summary_metric="52,097 records across 12 columns",
+        )
+
+    monkeypatch.setattr("ui.pages.smart_questions.fetch_github_repo_metrics", _fake_fetch)
+
+    resume = ParsedResume(
+        filename="no_links.docx",
+        file_type="docx",
+        raw_text="Summary\nData Analyst.\nSkills\nPython, SQL, Power BI\nProjects\nSales Insights Dashboard\n• Built sales dashboard in Power BI.",
+        cleaned_text="Summary\nData Analyst.\nSkills\nPython, SQL, Power BI\nProjects\nSales Insights Dashboard\n• Built sales dashboard in Power BI.",
+        sections={
+            "summary": ["Data Analyst."],
+            "skills": ["Python, SQL, Power BI"],
+            "projects": [
+                "Sales Insights Dashboard",
+                "• Built sales dashboard in Power BI.",
+            ],
+        },
+        detected_headings=["summary", "skills", "projects"],
+        contact=ContactInfo(
+            name="Rahul Bansal",
+            emails=["rahul@example.com"],
+            phones=["9876543210"],
+        ),
+        layout=ResumeLayoutStats(word_count=45, bullet_count=1),
+    )
+
+    at = AppTest.from_file(r"D:\ai-resume-analyzer\app.py", default_timeout=20)
+    at.session_state["ollama_status"] = OllamaStatus(available=False, models=[], error="")
+    at.session_state["target_job_role"] = "Data Analyst"
+    at.session_state["parsed_resume"] = resume
+    at.session_state["current_page"] = "Upload Resume"
+    at.run()
+    assert not at.exception
+    assert at.session_state["missing_links"]["missing_linkedin"] is True
+    assert at.session_state["missing_links"]["missing_github_profile"] is True
+    assert "Sales Insights Dashboard" in at.session_state["missing_links"]["projects_missing_links"]
+
+    # Navigate to Step 6 -> Missing Profile & Project Links card should render all 3 fields
+    at.sidebar.radio[0].set_value("Smart Questions").run()
+    assert not at.exception
+
+    li_in = [ti for ti in at.text_input if ti.key == "sq_missing_linkedin_input"]
+    gh_in = [ti for ti in at.text_input if ti.key == "sq_missing_github_profile_input"]
+    proj_in = [ti for ti in at.text_input if ti.key == "sq_missing_proj_link_0"]
+    assert len(li_in) == 1 and len(gh_in) == 1 and len(proj_in) == 1
+
+    li_in[0].input("linkedin.com/in/rahulbansal").run()
+    [ti for ti in at.text_input if ti.key == "sq_missing_github_profile_input"][0].input("github.com/rahulbansal024").run()
+    [ti for ti in at.text_input if ti.key == "sq_missing_proj_link_0"][0].input("github.com/rahulbansal024/sales-bi").run()
+
+    [b for b in at.button if b.key == "sq_continue_step7_btn"][0].click().run()
+    assert not at.exception
+    assert at.session_state["current_page"] == "Resume Optimization"
+
+    # GitHub metric extraction triggered automatically from the entered project link
+    rewrites = at.session_state["bullet_rewrites"]
+    assert len(rewrites) == 1
+    assert "52,097 records across 12 columns" in rewrites[0].improved
+
+    # Step 9 & Step 10 include the injected LinkedIn, GitHub, and Project Link
+    at.sidebar.radio[0].set_value("Resume Preview & Editing").run()
+    assert not at.exception
+    draft = at.session_state["optimized_content"]
+    assert draft.contact_line == "rahul@example.com | 9876543210 | LinkedIn | GitHub"
+    assert draft.contact_links["LinkedIn"] == "https://linkedin.com/in/rahulbansal"
+    assert draft.contact_links["GitHub"] == "https://github.com/rahulbansal024"
+    assert "Sales Insights Dashboard | Link" in draft.project_bullets
+    assert draft.project_links["Sales Insights Dashboard | Link"] == "https://github.com/rahulbansal024/sales-bi"
+
+    at.sidebar.radio[0].set_value("Export Center").run()
+    assert not at.exception
+    pdf_bytes = at.session_state["optimized_pdf_bytes"]
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        uris = {lnk.get("uri") for lnk in doc[0].get_links() if lnk.get("uri")}
+    finally:
+        doc.close()
+    assert "https://linkedin.com/in/rahulbansal" in uris
+    assert "https://github.com/rahulbansal024" in uris
+    assert "https://github.com/rahulbansal024/sales-bi" in uris

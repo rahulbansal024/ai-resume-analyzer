@@ -298,6 +298,14 @@ def _format_project_lines_and_links(
                 if t:
                     github_url_by_title[t] = u
                 ordered_github_urls.append(u)
+    for proj_title, proj_u in (confirmations.project_link_inputs or {}).items():
+        nu = ensure_https_url(proj_u)
+        if nu:
+            t_key = proj_title.strip().lower()
+            if t_key:
+                github_url_by_title[t_key] = nu
+            if nu not in ordered_github_urls:
+                ordered_github_urls.append(nu)
     for u in (confirmations.github_repo_urls or {}).values():
         nu = ensure_https_url(u)
         if nu and nu not in ordered_github_urls:
@@ -395,13 +403,19 @@ def build_optimized_resume_content(
         _add_contact_item(contact.phones[0].strip())
 
     # Strictly personal profile URLs only (never project repo URLs or project app URLs).
-    for li in contact.linkedin_urls:
+    linkedin_candidates = list(contact.linkedin_urls)
+    if confirmations.profile_linkedin_url:
+        linkedin_candidates.append(confirmations.profile_linkedin_url)
+    for li in linkedin_candidates:
         li_url = ensure_https_url(li)
         if li_url and "linkedin.com" in li_url.lower():
             _add_contact_item("LinkedIn", li_url)
             break
 
-    for gh in contact.github_urls:
+    github_candidates = list(contact.github_urls)
+    if confirmations.profile_github_url:
+        github_candidates.append(confirmations.profile_github_url)
+    for gh in github_candidates:
         gh_url = ensure_https_url(gh)
         if gh_url and is_github_profile_url(gh_url):
             _add_contact_item("GitHub", gh_url)

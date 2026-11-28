@@ -8,6 +8,7 @@ import streamlit as st
 from src.analysis.ats_analyzer import evaluate_ats
 from src.analysis.job_matcher import analyze_job_match
 from src.analysis.role_profiles import build_default_role_jd, evaluate_role_alignment
+from src.parsers.resume_parser import detect_missing_links
 from ui.state import navigate_to
 from ui.theme import render_circular_gauge_html, render_progress_bars_html
 
@@ -58,6 +59,8 @@ def render_resume_analysis() -> None:
 
     ats = st.session_state.ats_audit
     st.session_state.missing_metric_entries = list(ats.missing_metric_entries)
+    missing_links = detect_missing_links(resume)
+    st.session_state.missing_links = missing_links
     match = st.session_state.job_match
     role_align = evaluate_role_alignment(resume, target_role)
 
@@ -173,6 +176,21 @@ def render_resume_analysis() -> None:
                     )
             else:
                 st.success("Every Experience and Project entry includes hard numerical metrics.")
+
+            if missing_links["has_any_missing"]:
+                missing_items: list[str] = []
+                if missing_links["missing_linkedin"]:
+                    missing_items.append("LinkedIn Profile")
+                if missing_links["missing_github_profile"]:
+                    missing_items.append("GitHub Profile")
+                proj_missing = list(missing_links["projects_missing_links"])  # type: ignore[arg-type]
+                if proj_missing:
+                    missing_items.append(f"Project link(s): {', '.join(proj_missing[:3])}")
+                st.info(
+                    "🔗 **Optional Links Not Detected:** "
+                    + " • ".join(missing_items)
+                    + ". You can add them in **Step 6 (Smart Questions)**."
+                )
 
             st.markdown("**ATS & Language Weaknesses**")
             for w in ats.weaknesses or ["No major structural weaknesses found."]:
