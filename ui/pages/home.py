@@ -33,8 +33,8 @@ def render_home() -> None:
             """
             <div class="rf-hero">
                 <div>
-                    <h1>Welcome back <span class="rf-gradient-text">⚡</span></h1>
-                    <p>Optimize your resume for your exact target job role with transparent Before &amp; After ATS scoring.</p>
+                    <h1>Hi Rahul, ready to beat the ATS? <span class="rf-gradient-text">⚡</span></h1>
+                    <p>Tailor your resume with quantified metrics, GitHub project insights, and instant ATS scoring.</p>
                 </div>
             </div>
             """,
