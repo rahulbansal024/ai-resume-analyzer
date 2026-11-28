@@ -542,6 +542,8 @@ def generate_bullet_rewrites(
         )
 
     _enforce_project_repo_metrics(rewrites, confirmations)
+    for rw in rewrites:
+        rw.improved = _dedupe_bullet_metrics(rw.improved)
     return rewrites
 
 
@@ -677,6 +679,57 @@ def suggest_keyword_placements(
     return suggestions
 
 
+_TRAIL_METRIC_CLAUSE_RE = re.compile(
+    r"(?:,\s*(?:with|across|covering|featuring|delivering|achieving|processing)\s+|\s+(?:across|covering|featuring|delivering)\s+)([^.,;]+)\.?$",
+    re.I,
+)
+_METRIC_NUM_UNIT_RE = re.compile(
+    r"\b(\d+(?:[.,]\d+)*\s*[kmb%]?)\s+(?:[a-z]+\s+){0,2}(rows|records|columns|tables|views|queries|measures|kpis|endpoints|orders|customers|users|dashboards)\b",
+    re.I,
+)
+
+
+def _dedupe_bullet_metrics(bullet_text: str) -> str:
+    """Remove duplicate metric phrases or repeated number+unit clauses within the same bullet."""
+    text = (bullet_text or "").strip()
+    if not text:
+        return text
+
+    # 1. If a trailing appended metric clause repeats a number+unit already present earlier, drop the trailing clause.
+    m_trail = _TRAIL_METRIC_CLAUSE_RE.search(text)
+    if m_trail:
+        prefix = text[: m_trail.start()].strip()
+        trail_phrase = m_trail.group(1).strip()
+        prefix_nums = extract_numbers_and_metrics(prefix)
+        trail_nums = extract_numbers_and_metrics(trail_phrase)
+        if trail_nums and trail_nums.issubset(prefix_nums):
+            text = prefix.rstrip(".,;") + "."
+
+    # 2. Remove exact repeated metric phrases like "11 analytical SQL queries ... 11 analytical SQL queries"
+    seen_pairs: set[tuple[str, str]] = set()
+    for m in list(_METRIC_NUM_UNIT_RE.finditer(text)):
+        pair = (m.group(1).replace(",", "").strip().lower(), m.group(2).strip().lower())
+        if pair in seen_pairs:
+            # Remove redundant duplicate clause containing this second occurrence if comma/conjunction-delimited
+            dup_phrase = m.group(0)
+            cleaned = re.sub(
+                rf"(?:,\s*(?:with|using|via|across|covering|featuring|delivering)?\s*|\s+(?:and|with|using|via)\s+){re.escape(dup_phrase)}",
+                "",
+                text,
+                count=1,
+                flags=re.I,
+            )
+            if cleaned != text:
+                text = cleaned
+        else:
+            seen_pairs.add(pair)
+
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    if text and not text.endswith((".", "!", "?")):
+        text += "."
+    return text
+
+
 def apply_verified_metric_to_bullet(bullet_text: str, metric_text: str) -> str:
     """Incorporate a user-verified or GitHub-verified metric naturally without filenames or duplicates."""
     base = (bullet_text or "").strip()
@@ -687,28 +740,30 @@ def apply_verified_metric_to_bullet(bullet_text: str, metric_text: str) -> str:
     if not base or not metric:
         return base
     if metric.lower() in base.lower():
-        return base
+        return _dedupe_bullet_metrics(base)
 
     # Prevent duplicate insertion if the exact verified numbers are already present in the bullet.
     metric_nums = extract_numbers_and_metrics(metric)
     base_nums = extract_numbers_and_metrics(base)
     if metric_nums and metric_nums.issubset(base_nums):
-        return base
+        return _dedupe_bullet_metrics(base)
 
     cleaned_base = base.rstrip(".")
     low_m = metric.lower()
 
     if re.match(r"^(?:processing|delivering|achieving|covering|tracking|reducing|improving|serving|analyzing|handling)\b", low_m):
-        return f"{cleaned_base}, {metric}."
-    if any(k in low_m for k in ("accuracy", "f1", "r2", "r²", "auc", "rmse", "mae", "reduction", "faster", "speedup", "improvement")):
-        return f"{cleaned_base}, achieving {metric}."
-    if any(k in low_m for k in ("dax", "kpi", "measure", "dashboard", "chart", "visual", "report")):
-        return f"{cleaned_base} featuring {metric}."
-    if any(k in low_m for k in ("table", "queries", "query", "view", "endpoint")):
-        return f"{cleaned_base} across {metric}."
-    if any(k in low_m for k in ("row", "record", "order", "customer", "user", "transaction", "column")):
-        return f"{cleaned_base} covering {metric}."
-    return f"{cleaned_base} delivering {metric}."
+        result = f"{cleaned_base}, {metric}."
+    elif any(k in low_m for k in ("accuracy", "f1", "r2", "r²", "auc", "rmse", "mae", "reduction", "faster", "speedup", "improvement")):
+        result = f"{cleaned_base}, achieving {metric}."
+    elif any(k in low_m for k in ("dax", "kpi", "measure", "dashboard", "chart", "visual", "report")):
+        result = f"{cleaned_base} featuring {metric}."
+    elif any(k in low_m for k in ("table", "queries", "query", "view", "endpoint")):
+        result = f"{cleaned_base} across {metric}."
+    elif any(k in low_m for k in ("row", "record", "order", "customer", "user", "transaction", "column")):
+        result = f"{cleaned_base} covering {metric}."
+    else:
+        result = f"{cleaned_base} delivering {metric}."
+    return _dedupe_bullet_metrics(result)
 
 
 def _project_metric_question(rw: BulletRewrite) -> str:

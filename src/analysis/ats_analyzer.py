@@ -339,7 +339,7 @@ def auto_discover_and_enrich_projects(
                         break
             if existing_payload is None:
                 metrics_obj = fetch_github_repo_metrics(proj["url"], session=session)
-                if metrics_obj.error and username and proj["source"] == "direct":
+                if metrics_obj.error and username:
                     if user_repos is None:
                         user_repos = discover_github_repos_for_user(username, session=session)
                     matched = fuzzy_match_project_to_repo(proj["title"], user_repos)
@@ -352,14 +352,19 @@ def auto_discover_and_enrich_projects(
                 payload = dict(existing_payload)
 
             proj["repo_metrics"] = list(payload.get("repo_metrics") or payload.get("verified_facts") or [])
-            if confirmations is not None and not payload.get("error") and (proj["repo_metrics"] or payload.get("verified_facts")):
+            if confirmations is not None and proj["url"]:
                 b_ids = list(proj["bullet_ids"])
-                payload["bullet_ids"] = b_ids
-                payload["entry_title"] = proj["title"]
                 key = f"sq_metric_{b_ids[0]}" if b_ids else f"proj_{proj['title'][:30]}"
-                extracted = dict(confirmations.github_extracted_facts or {})
-                extracted[key] = payload
-                confirmations.github_extracted_facts = extracted
+                if not payload.get("error") and (proj["repo_metrics"] or payload.get("verified_facts")):
+                    payload["bullet_ids"] = b_ids
+                    payload["entry_title"] = proj["title"]
+                    extracted = dict(confirmations.github_extracted_facts or {})
+                    extracted[key] = payload
+                    confirmations.github_extracted_facts = extracted
+                # Always persist discovered project URL so Project Title | Link renders even when repo has no CSV/SQL metrics
+                proj_links_map = dict(confirmations.project_link_inputs or {})
+                proj_links_map.setdefault(proj["title"], proj["url"])
+                confirmations.project_link_inputs = proj_links_map
                 if b_ids:
                     repo_urls_map = dict(confirmations.github_repo_urls or {})
                     repo_urls_map.setdefault(key, proj["url"])

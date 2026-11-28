@@ -616,3 +616,120 @@ def test_auto_discovery_rate_limit_fallback_xlsx_and_post_llm_guarantee() -> Non
     assert len(rewrites) == 1
     assert "1,173" in rewrites[0].improved
     assert "9 columns" in rewrites[0].improved
+
+
+def test_project_header_strips_github_io_and_wrapped_url() -> None:
+    from src.generators.resume_builder import _split_project_header_and_url
+    from src.utils.text_utils import rejoin_wrapped_urls
+
+    raw_pdf_text = (
+        "PROJECTS\n"
+        "Global Sales Performance Dashboard (Excel, MySQL, Power BI) — github.com/rahulbansal024/Global-Sales-Performance-\n"
+        "Dashboard\n"
+        "• Built regional revenue dashboard.\n"
+        "Netflix UI Clone — rahulbansal024.github.io/netflix-clone\n"
+        "• Implemented responsive streaming UI.\n"
+    )
+    cleaned = rejoin_wrapped_urls(raw_pdf_text)
+    assert "github.com/rahulbansal024/Global-Sales-Performance-Dashboard" in cleaned
+    assert "Global-Sales-Performance-\n" not in cleaned
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    assert "Dashboard" not in lines
+
+    title, url = _split_project_header_and_url("Netflix UI Clone — rahulbansal024.github.io/netflix-clone | Link")
+    assert title == "Netflix UI Clone"
+    assert url == "https://rahulbansal024.github.io/netflix-clone"
+
+    resume = ParsedResume(
+        filename="resume.pdf",
+        file_type="pdf",
+        raw_text=cleaned,
+        cleaned_text=cleaned,
+        contact=ContactInfo(name="Rahul Bansal"),
+        sections={
+            "projects": [
+                "Netflix UI Clone — rahulbansal024.github.io/netflix-clone | Link",
+                "• Implemented responsive streaming UI.",
+            ]
+        },
+        detected_headings=["projects"],
+        layout=ResumeLayoutStats(),
+    )
+    optimized = build_optimized_resume_content(
+        resume=resume,
+        jd=None,
+        job_match=None,
+        rewrites=[],
+        confirmations=UserConfirmations(),
+    )
+    proj_lines = optimized.project_bullets
+    assert "Netflix UI Clone | Link" in proj_lines
+    assert all("rahulbansal024.github.io" not in line for line in proj_lines)
+    assert optimized.project_links.get("Netflix UI Clone | Link") == "https://rahulbansal024.github.io/netflix-clone"
+
+
+def test_step7_deduplicates_repeated_metric_phrases_in_bullet() -> None:
+    resume = ParsedResume(
+        filename="resume.pdf",
+        file_type="pdf",
+        raw_text="",
+        cleaned_text="",
+        contact=ContactInfo(name="Rahul Bansal"),
+        sections={
+            "projects": [
+                "Sales Data Analysis (MySQL) | https://github.com/rahulbansal024/Sales-Data-Analysis-MySQL",
+                "• Analyzed sales records and revenue trends using SQL queries.",
+            ]
+        },
+        detected_headings=["projects"],
+        layout=ResumeLayoutStats(),
+        link_map={
+            "Sales Data Analysis (MySQL)": "https://github.com/rahulbansal024/Sales-Data-Analysis-MySQL",
+        },
+    )
+    confirmations = UserConfirmations(
+        github_repo_urls={
+            "Sales Data Analysis (MySQL)": "https://github.com/rahulbansal024/Sales-Data-Analysis-MySQL",
+        },
+        github_extracted_facts={
+            "Sales Data Analysis (MySQL)": {
+                "repo_url": "https://github.com/rahulbansal024/Sales-Data-Analysis-MySQL",
+                "bullet_ids": ["b1"],
+                "verified_facts": ["11 analytical SQL queries"],
+                "repo_metrics": ["11 analytical SQL queries"],
+                "summary_metric": "11 analytical SQL queries",
+            }
+        },
+    )
+
+    class _DupMetricLLM:
+        def chat_json(self, model, system_prompt, user_prompt, temperature=0.1):
+            return {
+                "rewrites": [
+                    {
+                        "id": "b1",
+                        "improved": (
+                            "Engineered 11 analytical SQL queries to evaluate regional performance "
+                            "and discount trends across 11 analytical SQL queries."
+                        ),
+                        "rationale": "Added SQL metric.",
+                        "needs_metric_confirmation": False,
+                        "metric_prompt": "",
+                    }
+                ]
+            }
+
+    rewrites = generate_bullet_rewrites(
+        resume,
+        ollama_client=_DupMetricLLM(),  # type: ignore[arg-type]
+        model="openai/gpt-oss-120b",
+        confirmations=confirmations,
+    )
+    assert len(rewrites) == 1
+    assert rewrites[0].improved.lower().count("11 analytical sql queries") == 1
+
+    direct = apply_verified_metric_to_bullet(
+        "Engineered 11 analytical SQL queries across regional sales segments.",
+        "11 analytical SQL queries",
+    )
+    assert direct.lower().count("11 analytical sql queries") == 1

@@ -225,7 +225,7 @@ _INLINE_LINK_RE = re.compile(
     r"(?:https?://[^\s<>()]+|www\.[^\s<>()]+|"
     r"(?:[A-Za-z0-9_.-]+\.)?github\.com/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?/?|"
     r"(?:[A-Za-z0-9_.-]+\.)?linkedin\.com/in/[A-Za-z0-9_-]+/?|"
-    r"[A-Za-z0-9_.-]+\.streamlit\.app(?:/[^\s<>()]*)?|"
+    r"[A-Za-z0-9_.-]+\.(?:streamlit\.app|streamlitapp\.com|github\.io|vercel\.app|netlify\.app|onrender\.com|herokuapp\.com|hf\.space)(?:/[^\s<>()]*)?|"
     r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
     re.I,
 )
