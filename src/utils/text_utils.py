@@ -510,6 +510,8 @@ def is_role_or_project_header(line: str) -> bool:
         return False
     if is_bullet_line(line):
         return False
+    if cleaned.lower().startswith("tools used:"):
+        return False
     # Date ranges or month-year stamps (e.g., "Jan 2024 - Present", "2023 – 2024", "05/2023 - 08/2024")
     date_range_re = re.compile(
         r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(?:19|20)\d{2}"

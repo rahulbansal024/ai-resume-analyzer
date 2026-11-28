@@ -139,10 +139,14 @@ def build_tailored_summary_prompt(
     job_title: str,
     required_skills: list[str],
 ) -> tuple[str, str]:
-    """Build prompts for a concise, honest 2-3 sentence tailored professional summary."""
+    """Build prompts for a concise, honest, third-person 2-3 sentence professional summary."""
     system_prompt = (
         HONESTY_SYSTEM_RULES
-        + "\nWrite a concise 2-3 sentence ATS-friendly professional summary using ONLY the verified skills and experience provided."
+        + "\nWrite a concise 2-3 sentence ATS-friendly professional summary using ONLY the verified skills and experience provided.\n"
+        "- STRICT THIRD-PERSON STYLE: NEVER use first-person pronouns ('I', 'my', 'me', 'mine', 'we', 'our', 'where I').\n"
+        "- Open directly with core role/degree identity + concrete technical execution + business value "
+        "(e.g., 'MCA (AI & Data Science) candidate with hands-on experience building interactive Power BI dashboards, automating SQL/Python data pipelines...').\n"
+        "- NEVER wrap numbers, GPAs, or percentages in LaTeX '$' symbols (write '8.20/10', NEVER '$8.20/10$')."
     )
     user_prompt = f"""Target Job Title: {job_title or 'Target Role'}
 Verified Skills (ONLY mention skills from this list or the experience lines): {", ".join(verified_skills[:20])}

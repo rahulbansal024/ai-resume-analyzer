@@ -530,6 +530,14 @@ def _preview_section_html(title: str, lines: list[str]) -> str:
                 parts.append("<ul>")
                 in_list = True
             parts.append(f"<li>{html.escape(strip_bullet_prefix(text))}</li>")
+        elif text.lower().startswith("tools used:"):
+            if in_list:
+                parts.append("</ul>")
+                in_list = False
+            parts.append(
+                f'<p style="font-style:italic; color:#334155; font-size:0.8rem; margin-top:0.12rem;">'
+                f"{html.escape(text)}</p>"
+            )
         else:
             if in_list:
                 parts.append("</ul>")
@@ -549,7 +557,16 @@ def render_resume_paper_preview_html(content: OptimizedResumeContent) -> str:
         parts.append(f'<div class="rf-paper-contact">{html.escape(content.contact_line)}</div>')
     if content.summary:
         parts.append(f"<h2>Professional Summary</h2><p>{html.escape(content.summary)}</p>")
-    if content.skills:
+    if getattr(content, "categorized_skills", None):
+        sk_html = []
+        for row in content.categorized_skills:
+            if ":" in row:
+                cat, rest = row.split(":", 1)
+                sk_html.append(f"<p><strong>{html.escape(cat.strip())}:</strong> {html.escape(rest.strip())}</p>")
+            else:
+                sk_html.append(f"<p>{html.escape(row)}</p>")
+        parts.append(f"<h2>Skills</h2>{''.join(sk_html)}")
+    elif content.skills:
         parts.append(f"<h2>Skills</h2><p>{html.escape(', '.join(content.skills))}</p>")
 
     parts.append(_preview_section_html("Experience", content.experience_bullets))

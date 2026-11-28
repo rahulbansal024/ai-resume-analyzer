@@ -281,9 +281,10 @@ def test_preserves_exact_role_titles_dates_and_merges_wrapped_pdf_bullets() -> N
         rewrites=rewrites,
         confirmations=confirmations,
     )
-    # Exact company, title, and dates preserved verbatim; no generic sentence above role; no standalone bold fragments
+    # Exact company, title, and dates preserved verbatim; Tools used line appended cleanly at bottom
     assert content.experience_bullets[0] == "Data Analyst Intern | Tech Solutions Pvt. Ltd. | Jan 2024 - Jun 2024"
-    assert all(b.startswith("• ") for b in content.experience_bullets[1:])
+    assert all(b.startswith("• ") for b in content.experience_bullets[1:-1])
+    assert content.experience_bullets[-1].startswith("Tools used:")
     assert not any(b.strip() in {"duplicates.", "segment insights."} for b in content.experience_bullets)
     assert not any("Performed data analytics" in b for b in content.experience_bullets)
 
@@ -459,8 +460,8 @@ def test_missing_links_prompted_in_step6_and_injected_into_step9_and_step10(monk
     assert draft.contact_line == "rahul@example.com | 9876543210 | LinkedIn | GitHub"
     assert draft.contact_links["LinkedIn"] == "https://linkedin.com/in/rahulbansal"
     assert draft.contact_links["GitHub"] == "https://github.com/rahulbansal024"
-    assert "Sales Insights Dashboard | Link" in draft.project_bullets
-    assert draft.project_links["Sales Insights Dashboard | Link"] == "https://github.com/rahulbansal024/sales-bi"
+    assert "Sales Insights Dashboard - Retail & E-Commerce | Power BI, DAX | Link" in draft.project_bullets
+    assert draft.project_links["Sales Insights Dashboard - Retail & E-Commerce | Power BI, DAX | Link"] == "https://github.com/rahulbansal024/sales-bi"
 
     at.sidebar.radio[0].set_value("Export Center").run()
     assert not at.exception
@@ -663,9 +664,9 @@ def test_project_header_strips_github_io_and_wrapped_url() -> None:
         confirmations=UserConfirmations(),
     )
     proj_lines = optimized.project_bullets
-    assert "Netflix UI Clone | Link" in proj_lines
+    assert "Netflix UI Clone - Streaming Web UI | Link" in proj_lines
     assert all("rahulbansal024.github.io" not in line for line in proj_lines)
-    assert optimized.project_links.get("Netflix UI Clone | Link") == "https://rahulbansal024.github.io/netflix-clone"
+    assert optimized.project_links.get("Netflix UI Clone - Streaming Web UI | Link") == "https://rahulbansal024.github.io/netflix-clone"
 
 
 def test_step7_deduplicates_repeated_metric_phrases_in_bullet() -> None:
@@ -1005,3 +1006,105 @@ def test_extract_project_purpose_and_step6_purpose_prompt_and_step7_ats_formula(
     assert "1,173 records" in rewrites[0].improved
     assert "9 columns" in rewrites[0].improved
     assert 15 <= len(rewrites[0].improved.split()) <= 25
+
+
+def test_ats_structure_third_person_summary_categorized_skills_project_headers_and_tools_used() -> None:
+    import docx
+
+    from src.analysis.resume_improver import clean_summary_text, generate_tailored_summary
+
+    raw_sum = "I am an MCA (Al & Data Science) student with $8.20/10$ CGPA, where I built Power BI dashboards and automated SQL pipelines."
+    cleaned_sum = clean_summary_text(raw_sum)
+    assert "$" not in cleaned_sum
+    assert "8.20/10" in cleaned_sum
+    assert "where I" not in cleaned_sum.lower()
+    assert not any(tok in cleaned_sum.lower().split() for tok in ("i", "my", "me"))
+
+    resume = ParsedResume(
+        filename="candidate.docx",
+        file_type="docx",
+        raw_text="",
+        cleaned_text=raw_sum,
+        sections={
+            "summary": [raw_sum],
+            "skills": [
+                "Power BI (DAX, Power Query), MySQL (Joins, CTES, Schema Design), Python (Pandas, NumPy), "
+                "Statistical, Al, Git, GitHub, Logical Reasoning, Communication"
+            ],
+            "experience": [
+                "Data Analyst Intern | Acme Analytics | Jan 2025 - Jun 2025",
+                "• Cleaned retail datasets and built weekly executive KPI reporting dashboards using Power BI and SQL.",
+            ],
+            "projects": [
+                "Global Sales Performance Dashboard (Excel, MySQL, Power BI) | https://github.com/rahulbansal024/Global-Sales-Performance-Dashboard",
+                "• Integrated Excel, Power Query, MySQL, and Power BI to track regional profit leaks.",
+            ],
+            "education": ["MCA (AI & Data Science), 8.20/10 CGPA"],
+        },
+        detected_headings=["summary", "skills", "experience", "projects", "education"],
+        contact=ContactInfo(
+            name="Rahul Bansal",
+            emails=["rahul@example.com"],
+            phones=["9876543210"],
+            linkedin_urls=["https://linkedin.com/in/rahulbansal"],
+            github_urls=["https://github.com/rahulbansal024"],
+        ),
+        layout=ResumeLayoutStats(),
+    )
+
+    sq = generate_smart_questions(resume=resume, jd=None, ats_audit=None, job_match=None)
+    exp_questions = [q for q in sq if q.section == "Experience"]
+    assert len(exp_questions) >= 1
+    assert "datasets cleaned" in exp_questions[0].question.lower() or "kpis automated" in exp_questions[0].question.lower()
+
+    opt = build_optimized_resume_content(
+        resume=resume,
+        jd=None,
+        job_match=None,
+        rewrites=[],
+        confirmations=UserConfirmations(),
+        summary_text=generate_tailored_summary(resume, None, ["Power BI", "MySQL", "Python"]),
+    )
+
+    # (a) Third-person summary without '$'
+    assert "$" not in opt.summary
+    assert "8.20/10" in opt.summary
+    assert "where i" not in opt.summary.lower()
+
+    # (b) Categorized skills + cleaned typos + no unrequested filler soft skills
+    skills_joined = "\n".join(opt.categorized_skills)
+    assert "BI & Visualization:" in skills_joined
+    assert "Databases & SQL:" in skills_joined
+    assert "Programming & Analysis:" in skills_joined
+    assert "Tools & Collaboration:" in skills_joined
+    assert "CTEs" in skills_joined
+    assert "CTES" not in skills_joined
+    assert "Statistical Analysis" in skills_joined
+    assert "AI" in skills_joined
+    assert "Logical Reasoning" not in opt.skills
+    assert "Communication" not in opt.skills
+
+    # (c) Keyword-rich project headers: Title - Domain | Tools | Link
+    assert any(
+        line.startswith("Global Sales Performance Dashboard - Retail & E-Commerce | ")
+        and line.endswith("| Link")
+        and "Power BI" in line
+        and "MySQL" in line
+        for line in opt.project_bullets
+    )
+
+    # (d) Experience 'Tools used:' booster italicized in DOCX
+    assert any(line.startswith("Tools used:") and "Power BI" in line for line in opt.experience_bullets)
+    docx_bytes = generate_ats_docx(opt)
+    doc = docx.Document(io.BytesIO(docx_bytes))
+    tools_paras = [p for p in doc.paragraphs if p.text.startswith("Tools used:")]
+    assert len(tools_paras) == 1
+    assert all(r.italic for r in tools_paras[0].runs)
+
+    # 1-page ATS PDF export still fits on 1 page
+    pdf_bytes = generate_ats_pdf(opt)
+    pdf_doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        assert pdf_doc.page_count == 1
+    finally:
+        pdf_doc.close()

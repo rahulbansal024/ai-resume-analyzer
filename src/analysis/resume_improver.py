@@ -686,6 +686,46 @@ def generate_bullet_rewrites(
     return rewrites
 
 
+_LATEX_DOLLAR_NUM_RE = re.compile(r"\$([0-9][0-9.,/%a-zA-Z\s:-]{0,24})\$")
+
+
+def clean_summary_text(text: str) -> str:
+    """Enforce crisp third-person resume prose and strip stray LaTeX '$' markers around GPAs/numbers."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return ""
+
+    # Strip raw LaTeX math delimiters around numbers/GPAs like "$8.20/10$" -> "8.20/10"
+    cleaned = _LATEX_DOLLAR_NUM_RE.sub(lambda m: m.group(1).strip(), cleaned)
+
+    # Convert common first-person phrasing into clean third-person ATS prose
+    replacements = (
+        (r",?\s*\bwhere\s+I\s+([a-z]+)ed\b", lambda m: f", {m.group(1).lower()}ing"),
+        (r",?\s*\bwhere\s+I\s+worked\s+on\b", ", focusing on"),
+        (r",?\s*\bwhere\s+I\s+built\b", ", building"),
+        (r",?\s*\bwhere\s+I\s+developed\b", ", developing"),
+        (r",?\s*\bwhere\s+I\b", ", applying"),
+        (r"\bI\s+have\s+hands-on\s+experience\b", "Brings hands-on experience"),
+        (r"\bI\s+am\s+a\s+", ""),
+        (r"\bI\s+am\s+an\s+", ""),
+        (r"\bI\s+am\s+", ""),
+        (r"\bI\s+bring\b", "Brings"),
+        (r"\bmy\s+", ""),
+        (r"\bI\s+", ""),
+    )
+    for pat, repl in replacements:
+        cleaned = re.sub(pat, repl, cleaned, flags=re.I)
+
+    cleaned = re.sub(r"\s+([,.;:])", r"\1", cleaned)
+    cleaned = re.sub(r",\s*,", ",", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    if cleaned and cleaned[0].islower():
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    if cleaned and not cleaned.endswith((".", "!", "?")):
+        cleaned += "."
+    return cleaned
+
+
 def generate_tailored_summary(
     resume: ParsedResume,
     jd: ParsedJobDescription | None,
@@ -693,7 +733,7 @@ def generate_tailored_summary(
     ollama_client: OllamaClient | None = None,
     model: str | None = None,
 ) -> str:
-    """Create a concise, factual 2-3 sentence summary using only verified user facts."""
+    """Create a concise, factual 2-3 sentence third-person summary using only verified user facts."""
     current_summary = " ".join(resume.sections.get("summary", []))
     exp_lines = (
         resume.sections.get("experience", [])[:5]
@@ -711,20 +751,23 @@ def generate_tailored_summary(
         )
         try:
             data = ollama_client.chat_json(model=model, system_prompt=sys_prompt, user_prompt=user_prompt)
-            candidate = str(data.get("summary", "")).strip()
-            if candidate and not contains_unverified_numbers(resume.cleaned_text, candidate):
+            candidate = clean_summary_text(str(data.get("summary", "")).strip())
+            if candidate and not contains_unverified_numbers(clean_summary_text(resume.cleaned_text), candidate):
                 return candidate
         except OllamaError:
             pass
 
     if current_summary:
-        return current_summary
+        return clean_summary_text(current_summary)
 
     skills_preview = ", ".join(verified_skills[:6])
     role_part = f" targeting {jd.job_title} roles" if jd and jd.job_title else ""
     if skills_preview:
-        return f"Candidate{role_part} with verified hands-on experience in {skills_preview}."
-    return f"Motivated candidate{role_part} with relevant academic and project experience."
+        return clean_summary_text(
+            f"{jd.job_title if jd and jd.job_title else 'Analytics'} candidate with hands-on experience "
+            f"delivering data solutions using {skills_preview}."
+        )
+    return clean_summary_text(f"Technical candidate{role_part} with verified academic and project execution.")
 
 
 PLACEMENT_CLUES: dict[str, tuple[str, ...]] = {
@@ -942,6 +985,11 @@ def _entry_metric_question(entry: MissingMetricEntry, bullet_text: str, part: in
             f"For {entry.section} \"{label}\", what measurable improvement or model/system result "
             "(e.g., % accuracy, F1 score, latency reduction, or users served) did you observe?"
         )
+    if entry.section in {"Experience", "Internships"}:
+        return (
+            f"For {entry.section} \"{label}\", what measurable scale or impact did you achieve "
+            "(e.g., datasets cleaned, KPIs automated, or reporting time saved)?"
+        )
     if any(k in low for k in ("dashboard", "power bi", "tableau", "chart", "visual", "kpi", "report")):
         return (
             f"For {entry.section} \"{label}\", how many KPIs, DAX measures, charts, or records "
@@ -1000,9 +1048,9 @@ def generate_smart_questions(
     default_resume_github = c.github_urls[0] if c.github_urls else ""
 
     if flagged_entries:
-        # Prioritize Projects first, then Experience/Internships
-        ordered_entries = [e for e in flagged_entries if e.section == "Projects"] + [
-            e for e in flagged_entries if e.section != "Projects"
+        # Ensure Experience/Internships without metrics are always surfaced first alongside Projects.
+        ordered_entries = [e for e in flagged_entries if e.section != "Projects"] + [
+            e for e in flagged_entries if e.section == "Projects"
         ]
         for entry in ordered_entries:
             is_project = entry.section == "Projects"
@@ -1012,12 +1060,17 @@ def generate_smart_questions(
 
             primary_bid = entry.bullet_ids[0] if entry.bullet_ids else entry.entry_id
             primary_bullet = entry.unquantified_bullets[0] if entry.unquantified_bullets else entry.entry_title
+            metric_hint = (
+                "Examples: 12 datasets cleaned, 4 KPIs automated, saved 3 hrs/week (leave blank to skip)"
+                if not is_project
+                else "Examples: 52,097 records, 12 DAX measures & 6 KPIs, 36% accuracy (leave blank to use GitHub)"
+            )
             questions.append(
                 SmartQuestion(
                     id=f"sq_metric_{primary_bid}",
                     question=_entry_metric_question(entry, primary_bullet, part=1),
                     category="metric",
-                    hint="Examples: 52,097 records, 12 DAX measures & 6 KPIs, 36% accuracy (leave blank to use GitHub)",
+                    hint=metric_hint,
                     target_id=primary_bid,
                     entry_id=entry.entry_id,
                     section=entry.section,

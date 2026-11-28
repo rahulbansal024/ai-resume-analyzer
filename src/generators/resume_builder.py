@@ -13,7 +13,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
-from src.analysis.resume_improver import apply_verified_metric_to_bullet
+from src.analysis.resume_improver import apply_verified_metric_to_bullet, clean_summary_text
 from src.models import (
     BulletRewrite,
     GrammarIssue,
@@ -42,6 +42,101 @@ from src.utils.text_utils import (
 )
 
 
+_FILLER_SOFT_SKILLS = {
+    "logical reasoning",
+    "communication",
+    "verbal communication",
+    "written communication",
+    "interpersonal skills",
+    "teamwork",
+    "collaboration",
+    "problem solving",
+    "problem-solving",
+    "time management",
+    "hardworking",
+    "self-motivated",
+    "adaptability",
+    "quick learner",
+    "leadership",
+    "critical thinking",
+    "analytical thinking",
+    "attention to detail",
+}
+
+_SKILL_TYPO_REPLACEMENTS = (
+    (re.compile(r"\bCTES\b"), "CTEs"),
+    (re.compile(r"\bCtes\b"), "CTEs"),
+    (re.compile(r"\bAl\b"), "AI"),
+)
+
+
+def _clean_skill_token(token: str) -> str:
+    """Fix common OCR/truncation skill typos while preserving parenthetical groupings."""
+    cleaned = re.sub(r"\s+", " ", (token or "").strip())
+    if not cleaned:
+        return ""
+    for pat, repl in _SKILL_TYPO_REPLACEMENTS:
+        cleaned = pat.sub(repl, cleaned)
+    if cleaned.lower() == "statistical":
+        return "Statistical Analysis"
+    cleaned = re.sub(r"\bStatistical(?=\s*(?:,|\)|$))", "Statistical Analysis", cleaned)
+    return cleaned
+
+
+def categorize_skills_for_ats(skills: list[str]) -> list[str]:
+    """Group flat verified skills into 3-4 clean ATS-scannable category lines."""
+    if not skills:
+        return []
+
+    buckets: dict[str, list[str]] = {
+        "BI & Visualization": [],
+        "Databases & SQL": [],
+        "Programming & Analysis": [],
+        "Tools & Collaboration": [],
+    }
+
+    bi_kw = (
+        "power bi", "dax", "power query", "data modeling", "tableau", "looker",
+        "visualization", "visualisation", "dashboard", "reporting", "matplotlib",
+        "seaborn", "plotly", "chart", "kpi", "bi",
+    )
+    sql_kw = (
+        "mysql", "postgresql", "postgres", "sqlite", "mongodb", "sql", "joins",
+        "cte", "window function", "schema", "database", "data cleaning", "eda",
+        "etl", "data warehousing", "normalization", "nosql", "snowflake", "bigquery",
+    )
+    prog_kw = (
+        "python", "pandas", "numpy", "scikit", "sklearn", "streamlit", "fastapi",
+        "flask", "django", "java", "c++", "javascript", "typescript", "excel",
+        "pivot", "xlookup", "vlookup", "statistical", "statistics", "machine learning",
+        "deep learning", "nlp", "ai", "forecasting", "regression", "classification",
+        "html", "css", "react", "node", "r ",
+    )
+
+    for raw in skills:
+        cleaned = _clean_skill_token(raw)
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        base = low.split("(", 1)[0].strip()
+
+        if any(k in low for k in bi_kw):
+            buckets["BI & Visualization"].append(cleaned)
+        elif any(k in low for k in sql_kw) and not base.startswith(("python", "java", "c++")):
+            buckets["Databases & SQL"].append(cleaned)
+        elif any(k in low for k in prog_kw) or base in {"r", "c"}:
+            buckets["Programming & Analysis"].append(cleaned)
+        else:
+            buckets["Tools & Collaboration"].append(cleaned)
+
+    lines: list[str] = []
+    for cat in ("BI & Visualization", "Databases & SQL", "Programming & Analysis", "Tools & Collaboration"):
+        items = deduplicate_preserve_order(buckets[cat])
+        if items:
+            lines.append(f"{cat}: {', '.join(items)}")
+    return lines
+
+
 def extract_verified_skills(
     resume: ParsedResume,
     job_match: JobMatchResult | None,
@@ -49,6 +144,11 @@ def extract_verified_skills(
     confirmations: UserConfirmations,
 ) -> list[str]:
     """Build prioritized skill list using ONLY verified resume skills + user confirmations."""
+    jd_allowed_soft: set[str] = set()
+    if jd:
+        for s in jd.required_skills + jd.preferred_skills + jd.keywords:
+            jd_allowed_soft.add(normalize_skill(s))
+
     raw_skill_tokens: list[str] = []
     for line in resume.sections.get("skills", []):
         cleaned_line = strip_bullet_prefix(line)
@@ -58,25 +158,30 @@ def extract_verified_skills(
             if "(" not in prefix and len(prefix.split()) <= 4:
                 cleaned_line = rest
         for tok in split_skills_outside_parens(cleaned_line):
-            if tok and len(tok) <= 95:
-                raw_skill_tokens.append(tok)
+            cleaned_tok = _clean_skill_token(tok)
+            if not cleaned_tok or len(cleaned_tok) > 95:
+                continue
+            low_tok = cleaned_tok.lower()
+            if low_tok in _FILLER_SOFT_SKILLS and normalize_skill(cleaned_tok) not in jd_allowed_soft:
+                continue
+            raw_skill_tokens.append(cleaned_tok)
 
     existing_skill_blob = " | ".join(raw_skill_tokens).lower()
     if job_match:
         for item in job_match.matched_skills:
-            # Avoid adding redundant standalone skills already represented inside a grouped skill like "Python (Pandas, NumPy)".
-            if not skill_in_text(item.skill, existing_skill_blob)[0]:
-                raw_skill_tokens.append(item.skill)
+            cleaned_item = _clean_skill_token(item.skill)
+            if not skill_in_text(cleaned_item, existing_skill_blob)[0]:
+                raw_skill_tokens.append(cleaned_item)
 
     # ONLY add missing skills that the user explicitly confirmed in the UI.
-    confirmed_only = [s.strip() for s in confirmations.confirmed_skills if s.strip()]
+    confirmed_only = [_clean_skill_token(s) for s in confirmations.confirmed_skills if s.strip()]
     display_lookup: dict[str, str] = {}
     if job_match:
         for item in job_match.missing_skills + job_match.partial_skills:
-            display_lookup[normalize_skill(item.skill)] = item.skill
+            display_lookup[normalize_skill(item.skill)] = _clean_skill_token(item.skill)
     if jd:
         for sk in jd.required_skills + jd.preferred_skills + jd.keywords:
-            display_lookup.setdefault(normalize_skill(sk), sk)
+            display_lookup.setdefault(normalize_skill(sk), _clean_skill_token(sk))
 
     negative_ans_re = re.compile(r"^(?:no\b|none\b|n/?a\b|not\s+|never\b|haven't\b|don't\b)", re.I)
     for qid, ans in confirmations.smart_question_answers.items():
@@ -280,20 +385,131 @@ def _split_project_header_and_url(
     return prefix, url
 
 
+_PROJECT_TOOL_CATALOG = (
+    ("Excel", r"\bexcel\b"),
+    ("Power Query", r"\bpower\s*query\b"),
+    ("MySQL", r"\bmysql\b"),
+    ("PostgreSQL", r"\bpostgres(?:ql)?\b"),
+    ("SQL", r"\bsql\b"),
+    ("Power BI", r"\bpower\s*bi\b"),
+    ("DAX", r"\bdax\b"),
+    ("Tableau", r"\btableau\b"),
+    ("Python", r"\bpython\b"),
+    ("Pandas", r"\bpandas\b"),
+    ("NumPy", r"\bnumpy\b"),
+    ("Scikit-learn", r"\bscikit[- ]learn\b|\bsklearn\b"),
+    ("Streamlit", r"\bstreamlit\b"),
+    ("Java Swing", r"\bjava\s*swing\b|\bjframe\b"),
+    ("Java", r"\bjava\b"),
+    ("HTML", r"\bhtml\b"),
+    ("CSS", r"\bcss\b"),
+    ("JavaScript", r"\bjavascript\b"),
+    ("React", r"\breact\b"),
+    ("FastAPI", r"\bfastapi\b"),
+    ("PyMuPDF", r"\bpymupdf\b"),
+    ("python-docx", r"\bpython-docx\b"),
+)
+
+
+def _infer_project_domain(title: str, bullets: list[str], purpose: str = "") -> str:
+    """Infer concise ATS business domain from project title, bullets, and README purpose."""
+    blob = " ".join([title, *bullets, purpose]).lower()
+    if any(k in blob for k in ("superstore", "retail", "e-commerce", "ecommerce", "sales", "store", "orders")):
+        return "Retail & E-Commerce"
+    if any(k in blob for k in ("hotel", "reservation", "hospitality", "booking", "room")):
+        return "Hospitality Management"
+    if any(k in blob for k in ("netflix", "streaming", "landing page", "ui clone")):
+        return "Streaming Web UI"
+    if any(k in blob for k in ("movie", "recommendation", "cinema", "film", "genre")):
+        return "Media & Recommendations"
+    if any(k in blob for k in ("finance", "financial", "bank", "credit", "loan", "fraud")):
+        return "Financial Analytics"
+    if any(k in blob for k in ("health", "medical", "patient", "clinical")):
+        return "Healthcare Analytics"
+    if any(k in blob for k in ("resume", "ats", "job", "career")):
+        return "HR & Career Tech"
+    if any(k in blob for k in ("churn", "customer", "retention", "marketing")):
+        return "Customer Analytics"
+    if any(k in blob for k in ("dashboard", "analytics", "bi", "kpi", "dataset")):
+        return "Business Analytics"
+    return "Software Engineering"
+
+
+def _format_keyword_rich_project_header(
+    prefix: str,
+    bullets: list[str],
+    github_payload: dict | None = None,
+) -> str:
+    """Format header as '<Project Title> - <Business Domain> | <Key Tools Used>' when clean parts apply."""
+    raw = (prefix or "").strip()
+    if not raw:
+        return raw
+
+    # Separate existing pipe segments (avoid duplicating tools if already formatted)
+    parts = [p.strip() for p in raw.split("|") if p.strip()]
+    title_part = parts[0] if parts else raw
+    existing_tool_seg = parts[1] if len(parts) >= 2 else ""
+
+    # Pull parenthetical tools out of title (e.g. 'Sales Data Analysis (MySQL)') cleanly into Key Tools Used
+    explicit_tools: list[str] = []
+    paren_match = re.search(r"\(([^)]+)\)\s*$", title_part)
+    if paren_match:
+        cand = paren_match.group(1).strip()
+        if any(re.search(pat, cand, re.I) for _, pat in _PROJECT_TOOL_CATALOG):
+            explicit_tools.extend(split_skills_outside_parens(cand))
+            title_part = title_part[: paren_match.start()].strip(" -–—,|:")
+
+    if existing_tool_seg:
+        explicit_tools.extend(split_skills_outside_parens(existing_tool_seg))
+
+    purpose = str((github_payload or {}).get("purpose") or "")
+    scan_blob = " ".join([title_part, existing_tool_seg, *bullets, purpose])
+    detected_tools: list[str] = list(explicit_tools)
+    for label, pat in _PROJECT_TOOL_CATALOG:
+        if label == "SQL" and any(t in {"MySQL", "PostgreSQL"} for t in detected_tools):
+            continue
+        if label == "Java" and "Java Swing" in detected_tools and not re.search(r"\bjava\b(?!\s+swing)", scan_blob, re.I):
+            continue
+        if re.search(pat, scan_blob, re.I):
+            detected_tools.append(label)
+
+    for repo_tool in (github_payload or {}).get("tools_detected") or []:
+        t_clean = _clean_skill_token(str(repo_tool))
+        if t_clean and t_clean not in {"Jupyter Notebook"}:
+            if t_clean == "SQL" and any(t in {"MySQL", "PostgreSQL"} for t in detected_tools):
+                continue
+            detected_tools.append(t_clean)
+
+    deduped_tools = deduplicate_preserve_order(detected_tools)[:5]
+
+    if " - " in title_part:
+        enriched_title = title_part
+    else:
+        domain = _infer_project_domain(title_part, bullets, purpose)
+        enriched_title = f"{title_part} - {domain}" if domain else title_part
+
+    if deduped_tools:
+        return f"{enriched_title} | {', '.join(deduped_tools)}"
+    return enriched_title
+
+
 def _format_project_lines_and_links(
     project_lines: list[str],
     resume: ParsedResume,
     confirmations: UserConfirmations,
 ) -> tuple[list[str], dict[str, str]]:
-    """Normalize project header lines as a single 'Project Title | Link' line with no duplicate URL line."""
+    """Normalize project headers as '<Title> - <Domain> | <Key Tools> | Link' with no duplicate URL line."""
     link_map = resume.link_map or {}
     github_url_by_title: dict[str, str] = {}
+    github_payload_by_title: dict[str, dict] = {}
     ordered_github_urls: list[str] = []
 
     for payload in (confirmations.github_extracted_facts or {}).values():
         if isinstance(payload, dict):
             u = ensure_https_url(str(payload.get("repo_url") or ""))
             t = str(payload.get("entry_title") or "").strip().lower()
+            if t:
+                github_payload_by_title[t] = payload
             if u:
                 if t:
                     github_url_by_title[t] = u
@@ -311,34 +527,27 @@ def _format_project_lines_and_links(
         if nu and nu not in ordered_github_urls:
             ordered_github_urls.append(nu)
 
-    formatted_lines: list[str] = []
-    project_links: dict[str, str] = {}
+    # First pass: clean raw project headers, resolve URLs, and associate bullets with each header.
+    entries: list[tuple[str, str, str, list[str]]] = []  # (raw_prefix, clean_base, url, bullets)
+    orphan_bullets: list[str] = []
 
     for line in project_lines:
         raw = line.strip()
         if not raw:
             continue
         if is_bullet_line(raw):
-            formatted_lines.append(raw)
+            if entries:
+                entries[-1][3].append(raw)
+            else:
+                orphan_bullets.append(raw)
             continue
 
         prefix, url = _split_project_header_and_url(raw)
 
-        # Standalone URL or "Link" line below a project title: attach URL to preceding header and drop duplicate line.
         if not prefix:
-            if (
-                url
-                and formatted_lines
-                and not is_bullet_line(formatted_lines[-1])
-            ):
-                prev_raw = formatted_lines[-1]
-                prev_prefix, prev_url = _split_project_header_and_url(prev_raw, project_links)
-                resolved_url = prev_url or url
-                if prev_prefix:
-                    clean_prev = f"{prev_prefix} | Link"
-                    formatted_lines[-1] = clean_prev
-                    project_links.pop(prev_raw, None)
-                    project_links[clean_prev] = resolved_url
+            if url and entries and not entries[-1][2]:
+                prev_raw, prev_pref, _, prev_b = entries[-1]
+                entries[-1] = (prev_raw, prev_pref, url, prev_b)
             continue
 
         if not url:
@@ -356,18 +565,110 @@ def _format_project_lines_and_links(
                 if title_key and (title_key in low_prefix or low_prefix in title_key):
                     url = gh_u
                     break
-        if not url and len(ordered_github_urls) == 1 and not any(project_links.values()):
+        if not url and len(ordered_github_urls) == 1 and not any(e[2] for e in entries):
             if any(tok in raw.lower() for tok in ("| link", "| github", "| demo")):
                 url = ordered_github_urls[0]
 
+        entries.append((raw, prefix or raw, url, []))
+
+    formatted_lines: list[str] = list(orphan_bullets)
+    project_links: dict[str, str] = {}
+
+    for _, base_prefix, url, entry_bullets in entries:
+        low_p = base_prefix.lower()
+        gh_payload = next(
+            (p for t_k, p in github_payload_by_title.items() if t_k and (t_k in low_p or low_p in t_k)),
+            None,
+        )
+        rich_prefix = _format_keyword_rich_project_header(base_prefix, entry_bullets, gh_payload)
         if url:
-            clean_header = f"{prefix} | Link"
+            clean_header = f"{rich_prefix} | Link"
             formatted_lines.append(clean_header)
             project_links[clean_header] = url
         else:
-            formatted_lines.append(prefix or raw)
+            formatted_lines.append(rich_prefix)
+        formatted_lines.extend(entry_bullets)
 
     return formatted_lines, project_links
+
+
+_ROLE_TOOLS_CATALOG = (
+    ("Power BI", r"\bpower\s*bi\b"),
+    ("DAX", r"\bdax\b"),
+    ("Power Query", r"\bpower\s*query\b"),
+    ("Tableau", r"\btableau\b"),
+    ("MySQL", r"\bmysql\b"),
+    ("PostgreSQL", r"\bpostgres(?:ql)?\b"),
+    ("SQL", r"\bsql\b"),
+    ("Python", r"\bpython\b"),
+    ("Pandas", r"\bpandas\b"),
+    ("NumPy", r"\bnumpy\b"),
+    ("Scikit-learn", r"\bscikit[- ]learn\b|\bsklearn\b"),
+    ("Excel", r"\bexcel\b"),
+    ("Streamlit", r"\bstreamlit\b"),
+    ("Java", r"\bjava\b"),
+    ("FastAPI", r"\bfastapi\b"),
+    ("Data Cleaning", r"\bclean(?:ed|ing)?\b"),
+    ("EDA", r"\beda\b|\bexploratory\b"),
+    ("ETL", r"\betl\b|\bpipeline\b"),
+    ("KPI Reporting", r"\bkpi\b|\breporting\b|\bdashboard\b"),
+    ("Statistical Analysis", r"\bstatistic(?:s|al)\b"),
+    ("Forecasting", r"\bforecast(?:ing)?\b"),
+    ("Git", r"\bgit\b"),
+)
+
+
+def _append_role_tools_used_lines(lines: list[str]) -> list[str]:
+    """Append an italicized 'Tools used: ...' keyword line at the end of each experience/internship role."""
+    if not lines:
+        return lines
+
+    groups: list[tuple[list[str], list[str]]] = []
+    cur_headers: list[str] = []
+    cur_bullets: list[str] = []
+    has_tools_line = False
+
+    def _flush_role() -> None:
+        nonlocal cur_headers, cur_bullets, has_tools_line
+        if not cur_headers and not cur_bullets:
+            return
+        if cur_bullets and not has_tools_line:
+            blob = " ".join(cur_headers + cur_bullets)
+            tools_found: list[str] = []
+            for label, pat in _ROLE_TOOLS_CATALOG:
+                if label == "SQL" and any(t in {"MySQL", "PostgreSQL"} for t in tools_found):
+                    continue
+                if re.search(pat, blob, re.I):
+                    tools_found.append(label)
+            tools_deduped = deduplicate_preserve_order(tools_found)
+            if tools_deduped:
+                cur_bullets.append(f"Tools used: {', '.join(tools_deduped[:7])}")
+        groups.append((cur_headers, cur_bullets))
+        cur_headers = []
+        cur_bullets = []
+        has_tools_line = False
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith("tools used:"):
+            has_tools_line = True
+            cur_bullets.append(stripped)
+        elif is_bullet_line(stripped):
+            cur_bullets.append(stripped)
+        else:
+            if cur_bullets:
+                _flush_role()
+            cur_headers.append(stripped)
+
+    _flush_role()
+
+    out: list[str] = []
+    for hdrs, blts in groups:
+        out.extend(hdrs)
+        out.extend(blts)
+    return out
 
 
 def build_optimized_resume_content(
@@ -460,8 +761,10 @@ def build_optimized_resume_content(
     accepted_grammar = {orig.lower() for orig in confirmations.accepted_grammar_originals}
     if final_summary and g_issues:
         final_summary = _apply_grammar_fixes(final_summary, g_issues, accepted_grammar)
+    final_summary = clean_summary_text(final_summary)
 
     skills = extract_verified_skills(resume, job_match, jd, confirmations)
+    categorized_skills = categorize_skills_for_ats(skills)
     experience_lines = _rewrite_section_lines(
         resume.sections.get("experience", []), rewrites, confirmations, g_issues
     )
@@ -533,11 +836,15 @@ def build_optimized_resume_content(
             if bullet_item not in ach_list:
                 ach_list.append(bullet_item)
 
+    experience_lines = _append_role_tools_used_lines(experience_lines)
+    internship_lines = _append_role_tools_used_lines(internship_lines)
+
     return OptimizedResumeContent(
         header_name=header_name,
         contact_line=contact_line,
         summary=final_summary,
         skills=skills,
+        categorized_skills=categorized_skills,
         experience_bullets=experience_lines,
         project_bullets=project_lines,
         internship_bullets=internship_lines,
@@ -551,11 +858,16 @@ def build_optimized_resume_content(
 
 def _fit_docx_style_profile(content: OptimizedResumeContent) -> dict[str, float]:
     """Select compact font sizes and margins so the generated DOCX stays on 1 single page."""
+    skills_block = (
+        " ".join(content.categorized_skills)
+        if getattr(content, "categorized_skills", None)
+        else ", ".join(content.skills)
+    )
     all_text_parts = [
         content.header_name,
         content.contact_line,
         content.summary,
-        ", ".join(content.skills),
+        skills_block,
         *content.experience_bullets,
         *content.internship_bullets,
         *content.project_bullets,
@@ -731,6 +1043,16 @@ def _add_section_lines(
             p.paragraph_format.space_after = Pt(profile["item_after"])
             p.paragraph_format.line_spacing = profile["line_spacing"]
             _add_docx_runs_with_links(p, strip_bullet_prefix(text), profile["body_pt"], bold=False)
+        elif text.lower().startswith("tools used:"):
+            p = doc.add_paragraph()
+            p.paragraph_format.space_before = Pt(0.5)
+            p.paragraph_format.space_after = Pt(profile["item_after"] + 1.0)
+            p.paragraph_format.line_spacing = profile["line_spacing"]
+            t_run = p.add_run(text)
+            t_run.italic = True
+            t_run.font.name = "Calibri"
+            t_run.font.size = Pt(max(8.0, profile["body_pt"] - 0.5))
+            t_run.font.color.rgb = RGBColor(0x37, 0x41, 0x51)
         else:
             p = doc.add_paragraph()
             p.paragraph_format.space_before = Pt(2)
@@ -805,7 +1127,27 @@ def generate_ats_docx(content: OptimizedResumeContent) -> bytes:
         sum_run.font.name = "Calibri"
         sum_run.font.size = Pt(profile["body_pt"])
 
-    if content.skills:
+    if getattr(content, "categorized_skills", None):
+        _add_section_heading(doc, "Skills", profile)
+        for cat_line in content.categorized_skills:
+            sk_p = doc.add_paragraph()
+            sk_p.paragraph_format.space_before = Pt(0)
+            sk_p.paragraph_format.space_after = Pt(max(0.5, profile["item_after"]))
+            sk_p.paragraph_format.line_spacing = profile["line_spacing"]
+            if ":" in cat_line:
+                cat_lbl, cat_rest = cat_line.split(":", 1)
+                r_lbl = sk_p.add_run(f"{cat_lbl.strip()}: ")
+                r_lbl.bold = True
+                r_lbl.font.name = "Calibri"
+                r_lbl.font.size = Pt(profile["body_pt"])
+                r_rest = sk_p.add_run(cat_rest.strip())
+                r_rest.font.name = "Calibri"
+                r_rest.font.size = Pt(profile["body_pt"])
+            else:
+                r_all = sk_p.add_run(cat_line)
+                r_all.font.name = "Calibri"
+                r_all.font.size = Pt(profile["body_pt"])
+    elif content.skills:
         _add_section_heading(doc, "Skills", profile)
         sk_p = doc.add_paragraph()
         sk_p.paragraph_format.space_after = Pt(2)
@@ -901,6 +1243,11 @@ def _html_section_block(
                 parts.append("<ul>")
                 in_list = True
             parts.append(f"<li>{_html_inline_links(strip_bullet_prefix(text))}</li>")
+        elif text.lower().startswith("tools used:"):
+            if in_list:
+                parts.append("</ul>")
+                in_list = False
+            parts.append(f"<p class='tools'><i>{html.escape(text)}</i></p>")
         else:
             if in_list:
                 parts.append("</ul>")
@@ -931,7 +1278,16 @@ def generate_ats_pdf(content: OptimizedResumeContent) -> bytes:
         sections_html.append(
             f"<h2>PROFESSIONAL SUMMARY</h2><p>{_html_inline_links(content.summary)}</p>"
         )
-    if content.skills:
+    if getattr(content, "categorized_skills", None):
+        sk_rows: list[str] = []
+        for cat_line in content.categorized_skills:
+            if ":" in cat_line:
+                cat_lbl, cat_rest = cat_line.split(":", 1)
+                sk_rows.append(f"<p class='skill-row'><b>{html.escape(cat_lbl.strip())}:</b> {html.escape(cat_rest.strip())}</p>")
+            else:
+                sk_rows.append(f"<p class='skill-row'>{html.escape(cat_line)}</p>")
+        sections_html.append(f"<h2>SKILLS</h2>{''.join(sk_rows)}")
+    elif content.skills:
         sections_html.append(
             f"<h2>SKILLS</h2><p>{html.escape(', '.join(content.skills))}</p>"
         )
@@ -969,6 +1325,8 @@ def generate_ats_pdf(content: OptimizedResumeContent) -> bytes:
                   padding-bottom: 1.5pt; margin: {h2_top}pt 0 {gap_pt}pt 0; letter-spacing: 0.3pt; }}
             p {{ margin: 0 0 {gap_pt}pt 0; }}
             .sub {{ margin: {gap_pt + 1}pt 0 1pt 0; }}
+            .tools {{ margin: 0 0 {gap_pt}pt 0; color: #374151; font-size: {max(7.0, body_pt - 0.4)}pt; }}
+            .skill-row {{ margin: 0 0 {max(0.5, gap_pt - 0.5)}pt 0; }}
             ul {{ margin: 1pt 0 {gap_pt}pt 13pt; padding: 0; }}
             li {{ margin: 0 0 1.5pt 0; }}
             a {{ color: #1155cc; text-decoration: underline; }}

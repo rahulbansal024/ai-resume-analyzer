@@ -97,10 +97,15 @@ def render_optimized_resume() -> None:
             contact_line = st.text_input("Contact Line", value=draft.contact_line)
 
         summary_val = st.text_area("Professional Summary", value=draft.summary, height=90)
+        skills_display = (
+            "\n".join(draft.categorized_skills)
+            if getattr(draft, "categorized_skills", None)
+            else ", ".join(draft.skills)
+        )
         skills_val = st.text_area(
-            "Verified Skills (comma-separated)",
-            value=", ".join(draft.skills),
-            height=75,
+            "Verified Skills (categorized lines or comma-separated)",
+            value=skills_display,
+            height=95,
         )
         exp_val = st.text_area(
             "Experience (prefix bullets with • )",
@@ -123,11 +128,23 @@ def render_optimized_resume() -> None:
         with c_cert:
             cert_val = st.text_area("Certifications", value="\n".join(draft.certifications_lines), height=100)
 
+    raw_skill_lines = [ln.strip() for ln in (skills_val or "").splitlines() if ln.strip()]
+    parsed_categorized: list[str] = []
+    parsed_flat_skills: list[str] = []
+    for sln in raw_skill_lines:
+        if ":" in sln:
+            parsed_categorized.append(sln)
+            _, rest = sln.split(":", 1)
+            parsed_flat_skills.extend(split_skills_outside_parens(rest))
+        else:
+            parsed_flat_skills.extend(split_skills_outside_parens(sln))
+
     final_content = OptimizedResumeContent(
         header_name=header_name.strip() or "Candidate Name",
         contact_line=contact_line.strip(),
         summary=summary_val.strip(),
-        skills=split_skills_outside_parens(skills_val),
+        skills=parsed_flat_skills,
+        categorized_skills=parsed_categorized,
         experience_bullets=_lines_from_text(exp_val),
         project_bullets=_lines_from_text(proj_val),
         internship_bullets=_lines_from_text(intern_val),

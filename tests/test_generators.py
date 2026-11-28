@@ -193,13 +193,13 @@ def test_exported_pdf_and_docx_contain_real_clickable_hyperlinks() -> None:
         "Portfolio": "https://alexrivera.dev",
     }
 
-    # Project blocks: preserved closing parenthesis, single "Title | Link" line, no duplicate URL line
-    assert "Sales Data Analysis (MySQL) | Link" in content.project_bullets
-    assert "Movie Recommendation System | Link" in content.project_bullets
+    # Project blocks: keyword-rich "Title - Domain | Tools | Link" line, no duplicate URL line
+    assert "Sales Data Analysis - Retail & E-Commerce | MySQL | Link" in content.project_bullets
+    assert "Movie Recommendation System - Media & Recommendations | Link" in content.project_bullets
     assert not any("github.com/alex/sales-analysis-mysql" in ln for ln in content.project_bullets)
     assert not any("streamlit.app" in ln for ln in content.project_bullets)
-    assert content.project_links["Sales Data Analysis (MySQL) | Link"] == "https://github.com/alex/sales-analysis-mysql"
-    assert content.project_links["Movie Recommendation System | Link"] == "https://movie-recommendation-system.streamlit.app"
+    assert content.project_links["Sales Data Analysis - Retail & E-Commerce | MySQL | Link"] == "https://github.com/alex/sales-analysis-mysql"
+    assert content.project_links["Movie Recommendation System - Media & Recommendations | Link"] == "https://movie-recommendation-system.streamlit.app"
 
     # 1. Verify genuine /Subtype /Link & /URI annotations in exported PDF
     pdf_bytes = generate_ats_pdf(content)
@@ -214,8 +214,8 @@ def test_exported_pdf_and_docx_contain_real_clickable_hyperlinks() -> None:
         pdf_doc.close()
 
     assert "alex@example.com | 9876543210 | LinkedIn | GitHub | Portfolio" in pdf_text
-    assert "Sales Data Analysis (MySQL) | Link" in pdf_text
-    assert "Movie Recommendation System | Link" in pdf_text
+    assert "Sales Data Analysis - Retail & E-Commerce | MySQL | Link" in pdf_text
+    assert "Movie Recommendation System - Media & Recommendations | Link" in pdf_text
     assert "github.com/alex/sales-analysis-mysql" not in pdf_text
     assert "movie-recommendation-system.streamlit.app" not in pdf_text
 
