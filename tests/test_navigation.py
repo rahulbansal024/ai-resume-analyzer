@@ -183,3 +183,71 @@ def test_project_metrics_flow_and_export_center_pdf_docx() -> None:
     parsed_pdf = parse_resume("exported.pdf", pdf_bytes)
     assert "45,000 sales rows across 6 Key Performance Indicator (KPI) dashboards" in parsed_docx.cleaned_text
     assert "45,000 sales rows across 6 Key Performance Indicator (KPI) dashboards" in parsed_pdf.cleaned_text
+
+
+def test_sidebar_collapsed_and_instant_ats_card_on_upload() -> None:
+    import ast
+    from pathlib import Path
+    from io import BytesIO
+    from docx import Document
+
+    app_source = Path(r"D:\ai-resume-analyzer\app.py").read_text(encoding="utf-8")
+    tree = ast.parse(app_source)
+    page_config_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "set_page_config"
+    ]
+    assert len(page_config_calls) == 1
+    kw_map = {kw.arg: ast.literal_eval(kw.value) for kw in page_config_calls[0].keywords if kw.arg}
+    assert kw_map.get("initial_sidebar_state") == "collapsed"
+
+    # Build a real DOCX resume in memory and parse it like Step 3 upload does.
+    from src.parsers.resume_parser import parse_resume
+
+    doc = Document()
+    doc.add_paragraph("Rahul Sharma")
+    doc.add_paragraph("rahul@example.com | +91-9876543210 | linkedin.com/in/rahul")
+    doc.add_paragraph("Summary")
+    doc.add_paragraph("Aspiring Data Analyst skilled in Python, SQL, and dashboards.")
+    doc.add_paragraph("Skills")
+    doc.add_paragraph("Python, SQL, Excel, Power BI")
+    doc.add_paragraph("Projects")
+    doc.add_paragraph("• Built sales KPI dashboard tracking 12 monthly metrics in Power BI.")
+    buf = BytesIO()
+    doc.save(buf)
+    raw_bytes = buf.getvalue()
+    parsed = parse_resume("rahul_resume.docx", raw_bytes)
+
+    at = _boot_apptest("Upload Resume")
+    at.session_state["target_job_role"] = "Data Analyst"
+    at.session_state["parsed_resume"] = parsed
+    at.session_state["uploaded_file_sig"] = ("rahul_resume.docx", len(raw_bytes))
+    at.run()
+
+    assert not at.exception
+    assert at.session_state["ats_audit"] is not None
+    assert at.session_state["job_match"] is not None
+
+    rendered_markdown = "\n".join(m.value for m in at.markdown)
+    assert "Instant ATS Score Summary" in rendered_markdown
+    assert "Quick Score Breakdown" in rendered_markdown
+    assert "Formatting &amp; Parsing" in rendered_markdown or "Formatting & Parsing" in rendered_markdown
+    assert "Keyword Match" in rendered_markdown
+    assert "Quantification &amp; Impact" in rendered_markdown or "Quantification & Impact" in rendered_markdown
+    assert "Section Completeness" in rendered_markdown
+    assert "Top 3 Quick Fixes" in rendered_markdown
+
+    # Prominent CTA button advances cleanly to the next step (Step 4: Job Description).
+    opt_btn = [b for b in at.button if b.key == "upload_continue_optimize_btn"][0]
+    assert "Continue to Optimize & Boost Score" in opt_btn.label
+    opt_btn.click().run()
+    assert not at.exception
+    assert at.session_state["current_page"] == "Job Description"
+
+    # Step 5: ATS Analysis still works normally for full deep-dive diagnostics.
+    at.sidebar.radio[0].set_value("ATS Analysis").run()
+    assert not at.exception
+    assert any("5. ATS Analysis" in h.value for h in at.header)

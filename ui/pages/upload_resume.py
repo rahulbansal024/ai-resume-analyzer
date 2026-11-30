@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import streamlit as st
 
+from src.analysis.ats_analyzer import build_instant_ats_summary, evaluate_ats
+from src.analysis.job_matcher import analyze_job_match
+from src.analysis.role_profiles import build_default_role_jd
 from src.parsers.resume_parser import ResumeParseError, detect_missing_links, parse_resume
 from ui.state import navigate_to, reset_downstream_analysis
+from ui.theme import render_instant_ats_card_html
 
 
 def render_upload_resume() -> None:
-    """Render resume file upload, validation, layout diagnostics, and text review."""
+    """Render resume file upload, instant ATS summary card, layout diagnostics, and text review."""
     st.header("3. Upload Resume")
     target_role = (st.session_state.get("target_job_role") or "").strip()
     if target_role:
@@ -25,6 +29,7 @@ def render_upload_resume() -> None:
         help="Maximum file size: 10 MB. Scanned image-only PDFs cannot be read without text layers.",
     )
 
+    just_uploaded = False
     if uploaded is not None:
         raw_bytes = uploaded.getvalue()
         sig = (uploaded.name, len(raw_bytes))
@@ -34,6 +39,7 @@ def render_upload_resume() -> None:
                 st.session_state.parsed_resume = parsed
                 st.session_state.uploaded_file_sig = sig
                 reset_downstream_analysis()
+                just_uploaded = True
                 st.success(f"Successfully parsed **{parsed.filename}** ({parsed.file_type.upper()}).")
             except ResumeParseError as exc:
                 st.error(f"Could not read resume: {exc}")
@@ -43,6 +49,40 @@ def render_upload_resume() -> None:
     if resume is None:
         st.info("Upload a PDF or DOCX file above to inspect extracted text and ATS structure.")
         return
+
+    if not just_uploaded:
+        st.success(f"Resume ready: **{resume.filename}** ({resume.file_type.upper()}).")
+
+    # Automatically run the ATS analyzer in the background after parsing finishes.
+    user_jd = st.session_state.get("parsed_jd")
+    is_jd_mode = user_jd is not None and user_jd.extraction_method != "default_role"
+    effective_jd = user_jd if is_jd_mode else (build_default_role_jd(target_role) if target_role else None)
+
+    if st.session_state.ats_audit is None:
+        st.session_state.ats_audit = evaluate_ats(
+            resume,
+            target_role=target_role,
+            jd=effective_jd,
+        )
+        st.session_state.missing_metric_entries = list(st.session_state.ats_audit.missing_metric_entries)
+    if effective_jd is not None and st.session_state.job_match is None:
+        st.session_state.job_match = analyze_job_match(resume, effective_jd)
+
+    instant_summary = build_instant_ats_summary(
+        st.session_state.ats_audit,
+        st.session_state.get("job_match"),
+    )
+    st.markdown(
+        render_instant_ats_card_html(instant_summary, target_role=target_role),
+        unsafe_allow_html=True,
+    )
+    if st.button(
+        "Continue to Optimize & Boost Score →",
+        key="upload_continue_optimize_btn",
+        type="primary",
+        use_container_width=True,
+    ):
+        navigate_to("Job Description")
 
     for warn in resume.warnings:
         st.warning(warn)

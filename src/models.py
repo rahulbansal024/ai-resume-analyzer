@@ -284,3 +284,15 @@ class OptimizationReport:
     confirmed_skills_added: list[str] = field(default_factory=list)
     optimization_notes: list[str] = field(default_factory=list)
     comparison: OptimizationComparison | None = None
+
+
+@dataclass
+class InstantATSSummary:
+    """Compact instant ATS score summary rendered immediately after resume upload."""
+
+    overall_score: float
+    status_label: str
+    status_tone: str  # "ready", "good", "fair", or "needs_work"
+    analysis_mode: str
+    breakdown: list[tuple[str, float, float]] = field(default_factory=list)
+    quick_fixes: list[str] = field(default_factory=list)

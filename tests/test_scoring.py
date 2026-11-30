@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.analysis.ats_analyzer import evaluate_ats
+from src.analysis.ats_analyzer import build_instant_ats_summary, evaluate_ats
 from src.analysis.job_matcher import analyze_job_match
 from src.models import ContactInfo, ParsedJobDescription, ParsedResume, ResumeLayoutStats
 
@@ -139,3 +139,61 @@ def test_job_match_handles_exact_partial_missing_and_weight_redistribution() -> 
     match_no_pref = analyze_job_match(resume, jd_no_pref)
     assert match_no_pref.required_max == 55.0
     assert match_no_pref.preferred_max == 0.0
+
+
+def test_instant_ats_summary_breakdown_badges_and_top_3_fixes() -> None:
+    clean_bullets = [
+        "Built automated ETL pipelines reducing manual reporting by 40%.",
+        "Analyzed 25,000 customer records using Python and Pandas.",
+        "Developed SQL dashboards tracking 12 weekly KPIs.",
+        "Automated unit tests using pytest across 4 modules.",
+        "Optimized database queries cutting runtime from 12s to 3s.",
+        "Deployed Streamlit reporting app for 30 internal stakeholders.",
+    ]
+    summary_text = (
+        "Data Analyst with hands-on SQL, Python, Excel, and Power BI experience "
+        "building automated KPI dashboards and actionable business insights."
+    )
+    clean_text = (
+        "Priya Patel\npriya@example.com\n"
+        f"Summary\n{summary_text}\n"
+        "Skills\nPython, SQL, Pandas, Excel, Power BI, Data Visualization, Reporting, Data Cleaning, Data Analysis, Dashboard Development, Business Insights\n"
+        "Experience\n"
+        + "\n".join(f"• {b}" for b in clean_bullets)
+        + "\nProjects\nBuilt sales forecasting dashboard for retail datasets across 12 regions.\n"
+        + "Education\nB.Tech Computer Science, 2025\n"
+        + " ".join(f"item{i}" for i in range(60))
+    )
+    strong_resume = _build_resume(
+        bullets=clean_bullets,
+        headings=["summary", "skills", "experience", "projects", "education"],
+        cleaned_text=clean_text,
+        sections={
+            "summary": [summary_text],
+            "skills": ["Python, SQL, Pandas, Excel, Power BI, Data Cleaning, Data Visualization, Data Analysis, Dashboard Development, Business Insights, Reporting"],
+            "experience": clean_bullets,
+        },
+    )
+    strong_audit = evaluate_ats(strong_resume, target_role="Data Analyst")
+    strong_summary = build_instant_ats_summary(strong_audit)
+    assert strong_summary.overall_score >= 90.0
+    assert strong_summary.status_label == "90+ ATS Ready"
+    assert [label for label, _, _ in strong_summary.breakdown] == [
+        "Formatting & Parsing",
+        "Keyword Match",
+        "Quantification & Impact",
+        "Section Completeness",
+    ]
+    assert len(strong_summary.quick_fixes) <= 3
+
+    weak_resume = _build_resume(
+        bullets=["I worked on tasks"],
+        headings=["education"],
+        cleaned_text="Priya Patel\nEducation\nB.Tech",
+        table_count=2,
+    )
+    weak_audit = evaluate_ats(weak_resume, target_role="Data Analyst")
+    weak_summary = build_instant_ats_summary(weak_audit)
+    assert weak_summary.overall_score < 70.0
+    assert weak_summary.status_label == "Needs Work"
+    assert len(weak_summary.quick_fixes) == 3

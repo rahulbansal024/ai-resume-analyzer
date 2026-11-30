@@ -15,6 +15,8 @@ from src.github_metrics import (
 from src.models import (
     ATSAudit,
     ATSCriterionScore,
+    InstantATSSummary,
+    JobMatchResult,
     MissingMetricEntry,
     ParsedJobDescription,
     ParsedResume,
@@ -792,4 +794,94 @@ def evaluate_ats(
         recommendations=recommendations,
         missing_metric_entries=missing_metric_entries,
         analysis_mode=analysis_mode,
+    )
+
+
+def _instant_status(score: float) -> tuple[str, str]:
+    """Return (status_label, status_tone) for a 0-100 ATS score."""
+    if score >= 90.0:
+        return "90+ ATS Ready", "ready"
+    if score >= 70.0:
+        return "Good", "good"
+    if score >= 50.0:
+        return "Needs Work", "fair"
+    return "Needs Work", "needs_work"
+
+
+def build_instant_ats_summary(
+    ats: ATSAudit,
+    job_match: JobMatchResult | None = None,
+) -> InstantATSSummary:
+    """Build a compact instant ATS summary with 4 breakdown bars and top 3 quick fixes."""
+    overall = round(max(0.0, min(100.0, float(ats.total_score))), 1)
+    status_label, status_tone = _instant_status(overall)
+
+    c_map = {c.name: c for c in ats.criteria}
+    format_c = c_map.get("ATS Parsing & Formatting Safety")
+    rel_c = c_map.get("Role & Keyword Relevance")
+    metric_c = c_map.get("Measurable Achievements & Impact")
+    contact_c = c_map.get("Contact & Completeness")
+    struct_c = c_map.get("Structure & Standard Headings")
+
+    if job_match is not None and job_match.keyword_max > 0:
+        kw_score, kw_max = job_match.keyword_score, job_match.keyword_max
+    else:
+        kw_score = rel_c.score if rel_c else 0.0
+        kw_max = rel_c.max_score if rel_c else 15.0
+
+    sec_score = round((contact_c.score if contact_c else 0.0) + (struct_c.score if struct_c else 0.0), 1)
+    sec_max = round((contact_c.max_score if contact_c else 10.0) + (struct_c.max_score if struct_c else 15.0), 1)
+
+    breakdown = [
+        ("Formatting & Parsing", format_c.score if format_c else 0.0, format_c.max_score if format_c else 20.0),
+        ("Keyword Match", kw_score, kw_max),
+        ("Quantification & Impact", metric_c.score if metric_c else 0.0, metric_c.max_score if metric_c else 10.0),
+        ("Section Completeness", sec_score, sec_max),
+    ]
+
+    # Prioritize fixes from criteria with the largest point deficit.
+    quick_fixes: list[str] = []
+    seen_fixes: set[str] = set()
+    ordered_criteria = sorted(
+        ats.criteria,
+        key=lambda c: max(0.0, c.max_score - c.score),
+        reverse=True,
+    )
+    for criterion in ordered_criteria:
+        if criterion.max_score - criterion.score <= 0:
+            continue
+        for rec in criterion.recommendations:
+            cleaned = rec.strip()
+            if cleaned and cleaned.lower() not in seen_fixes:
+                seen_fixes.add(cleaned.lower())
+                quick_fixes.append(cleaned)
+                if len(quick_fixes) == 3:
+                    break
+        if len(quick_fixes) == 3:
+            break
+
+    if len(quick_fixes) < 3:
+        for fallback in list(ats.recommendations) + list(ats.weaknesses):
+            cleaned = fallback.strip()
+            if cleaned and cleaned.lower() not in seen_fixes:
+                seen_fixes.add(cleaned.lower())
+                quick_fixes.append(cleaned)
+                if len(quick_fixes) == 3:
+                    break
+
+    if len(quick_fixes) < 3 and job_match is not None and job_match.missing_skills:
+        top_missing = ", ".join(item.skill for item in job_match.missing_skills[:3])
+        skill_fix = (
+            f"Highlight genuine experience with missing role skill(s): {top_missing} (only if possessed)."
+        )
+        if skill_fix.lower() not in seen_fixes:
+            quick_fixes.append(skill_fix)
+
+    return InstantATSSummary(
+        overall_score=overall,
+        status_label=status_label,
+        status_tone=status_tone,
+        analysis_mode=ats.analysis_mode,
+        breakdown=breakdown,
+        quick_fixes=quick_fixes[:3],
     )

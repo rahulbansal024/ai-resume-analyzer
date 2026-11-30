@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 from typing import Iterable
 
-from src.models import OptimizedResumeContent
+from src.models import InstantATSSummary, OptimizedResumeContent
 from src.utils.text_utils import is_bullet_line, strip_bullet_prefix
 
 DARK_SAAS_CSS = """
@@ -398,6 +398,84 @@ DARK_SAAS_CSS = """
         margin-bottom: 0.18rem;
         color: #1F2937;
     }
+
+    /* Instant ATS Score Card (Step 3) */
+    .rf-instant-card {
+        background: linear-gradient(135deg, rgba(17, 22, 41, 0.98) 0%, rgba(13, 18, 34, 0.98) 100%);
+        border: 1px solid rgba(139, 92, 246, 0.36);
+        border-radius: 16px;
+        padding: 1.25rem 1.35rem;
+        margin: 0.75rem 0 0.9rem 0;
+        box-shadow: 0 14px 34px rgba(0, 0, 0, 0.42);
+    }
+    .rf-instant-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.65rem;
+        margin-bottom: 1rem;
+        padding-bottom: 0.75rem;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .rf-status-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        padding: 0.3rem 0.8rem;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        font-weight: 700;
+        letter-spacing: 0.01em;
+    }
+    .rf-instant-grid {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.35rem;
+        align-items: center;
+    }
+    .rf-instant-gauge {
+        flex: 0 0 auto;
+        text-align: center;
+        margin: 0 auto;
+    }
+    .rf-instant-bars {
+        flex: 1 1 260px;
+        min-width: 220px;
+    }
+    .rf-fixes-box {
+        margin-top: 1rem;
+        padding-top: 0.85rem;
+        border-top: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .rf-fix-item {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.55rem;
+        padding: 0.45rem 0.65rem;
+        margin-bottom: 0.4rem;
+        background: rgba(15, 23, 42, 0.65);
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        border-radius: 10px;
+        font-size: 0.84rem;
+        color: #E2E8F0;
+        line-height: 1.4;
+    }
+    .rf-fix-num {
+        flex: 0 0 auto;
+        width: 20px;
+        height: 20px;
+        border-radius: 999px;
+        background: rgba(124, 58, 237, 0.28);
+        border: 1px solid rgba(139, 92, 246, 0.5);
+        color: #DDD6FE;
+        font-size: 0.72rem;
+        font-weight: 700;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        margin-top: 0.08rem;
+    }
 </style>
 """
 
@@ -585,6 +663,93 @@ def render_resume_paper_preview_html(content: OptimizedResumeContent) -> str:
         </div>
         <div class="rf-paper">
             {"".join(parts)}
+        </div>
+    </div>
+    """
+
+
+def render_instant_ats_card_html(
+    summary: InstantATSSummary,
+    target_role: str = "",
+) -> str:
+    """Render the Instant ATS Score Summary Card shown immediately after resume upload."""
+    clamped = max(0.0, min(100.0, float(summary.overall_score)))
+    radius = 46
+    circumference = 2 * 3.14159265 * radius
+    offset = circumference * (1.0 - clamped / 100.0)
+
+    tone_styles = {
+        "ready": ("#22C55E", "rgba(34, 197, 94, 0.16)", "rgba(34, 197, 94, 0.45)", "#86EFAC"),
+        "good": ("#38BDF8", "rgba(56, 189, 248, 0.16)", "rgba(56, 189, 248, 0.45)", "#7DD3FC"),
+        "fair": ("#F59E0B", "rgba(245, 158, 11, 0.16)", "rgba(245, 158, 11, 0.45)", "#FCD34D"),
+        "needs_work": ("#EF4444", "rgba(239, 68, 68, 0.16)", "rgba(239, 68, 68, 0.45)", "#FCA5A5"),
+    }
+    stroke_color, badge_bg, badge_border, badge_text = tone_styles.get(
+        summary.status_tone,
+        tone_styles["fair"],
+    )
+
+    mode_text = summary.analysis_mode
+    if target_role.strip():
+        mode_text = f"{summary.analysis_mode} • Target: {target_role.strip()}"
+
+    bars_html = render_progress_bars_html(summary.breakdown)
+
+    if summary.quick_fixes:
+        fixes_items = "".join(
+            f'<div class="rf-fix-item"><span class="rf-fix-num">{idx}</span><span>{html.escape(fix)}</span></div>'
+            for idx, fix in enumerate(summary.quick_fixes, start=1)
+        )
+    else:
+        fixes_items = (
+            '<div class="rf-fix-item" style="border-color:rgba(34,197,94,0.35); color:#86EFAC;">'
+            "No critical ATS issues detected — your resume already meets core ATS benchmarks!"
+            "</div>"
+        )
+
+    return f"""
+    <div class="rf-instant-card">
+        <div class="rf-instant-header">
+            <div>
+                <div class="rf-card-title" style="font-size:1.05rem; margin-bottom:0.15rem;">
+                    Instant ATS Score Summary
+                </div>
+                <div class="rf-card-sub" style="margin-bottom:0;">
+                    {html.escape(mode_text)}
+                </div>
+            </div>
+            <span class="rf-status-badge"
+                  style="background:{badge_bg}; border:1px solid {badge_border}; color:{badge_text};">
+                ● {html.escape(summary.status_label)}
+            </span>
+        </div>
+        <div class="rf-instant-grid">
+            <div class="rf-instant-gauge">
+                <svg viewBox="0 0 110 110" width="128" height="128">
+                    <circle cx="55" cy="55" r="{radius}" fill="none" stroke="#1E293B" stroke-width="9" />
+                    <circle cx="55" cy="55" r="{radius}" fill="none" stroke="{stroke_color}" stroke-width="9"
+                            stroke-linecap="round"
+                            stroke-dasharray="{circumference:.2f}"
+                            stroke-dashoffset="{offset:.2f}"
+                            transform="rotate(-90 55 55)" />
+                    <text x="55" y="54" text-anchor="middle" fill="#FFFFFF" font-size="24" font-weight="700"
+                          font-family="sans-serif">{clamped:.0f}</text>
+                    <text x="55" y="71" text-anchor="middle" fill="#94A3B8" font-size="10" font-weight="600"
+                          font-family="sans-serif">/ 100 ATS</text>
+                </svg>
+            </div>
+            <div class="rf-instant-bars">
+                <div style="font-size:0.82rem; font-weight:600; color:#CBD5E1; margin-bottom:0.55rem;">
+                    Quick Score Breakdown
+                </div>
+                {bars_html}
+            </div>
+        </div>
+        <div class="rf-fixes-box">
+            <div style="font-size:0.84rem; font-weight:600; color:#F8FAFC; margin-bottom:0.5rem;">
+                Top 3 Quick Fixes
+            </div>
+            {fixes_items}
         </div>
     </div>
     """
